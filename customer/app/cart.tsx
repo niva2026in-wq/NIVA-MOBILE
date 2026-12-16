@@ -403,7 +403,10 @@ function CartCheckoutScreen() {
   const codAdvanceDisplayed = (() => {
     if (paymentMethod !== 'cod') return 0;
     if (!pricingCfg || !pricingCfg.cod_advance_enabled) return 0;
-    return Number(pricingCfg.cod_flat_amount); // flat-tier estimate for display
+    const flat = Number(pricingCfg.cod_flat_amount);
+    // Mirror the backend fallback: if flat is 0 or missing (misconfiguration),
+    // show the same Rs.9 default the backend will actually charge via Razorpay.
+    return flat > 0 ? flat : 9;
   })();
   const codAdvanceRef = pricingCfg ? Number(pricingCfg.cod_advance_ref) : 9;
 
