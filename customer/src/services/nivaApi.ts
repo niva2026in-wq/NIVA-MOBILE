@@ -46,19 +46,94 @@ const apiDel  = <T>(path: string, body?: unknown, token?: string) => apiFetch<T>
 
 // ─── Restaurants ─────────────────────────────────────────────────────────────
 export const restaurantsApi = {
-  /** Public list of active restaurants from the backend */
-  getActive: () =>
-    apiGet<{ success: boolean; restaurants: Restaurant[] }>('/api/restaurant-portal/restaurants/active'),
+  /**
+   * Public list of active restaurants from the backend.
+   * When `collegeId` is passed, the backend returns ONLY restaurants allocated
+   * to that college (allocation is enforced server-side). Omit it to list all
+   * active restaurants (single-campus / legacy behaviour).
+   */
+  getActive: (collegeId?: string | null) =>
+    apiGet<{ success: boolean; restaurants: Restaurant[] }>(
+      `/api/restaurant-portal/restaurants/active${collegeId ? `?collegeId=${encodeURIComponent(collegeId)}` : ''}`
+    ),
 
   /** All vendors (restaurant + vendor platforms) */
   getVendors: () =>
     apiGet<{ success: boolean; vendors: VendorInfo[] }>('/api/vendors/list'),
 };
 
+// ─── Colleges ────────────────────────────────────────────────────────────────
+// College names are admin-configured in the DB (never hardcoded in the app).
+// Cached for the session since the list changes rarely.
+let _collegesCache: Array<{ id: string; name: string; code?: string }> | null = null;
+
+export const collegesApi = {
+  list: async () => {
+    if (_collegesCache) return _collegesCache;
+    const res = await apiGet<{ success: boolean; colleges: Array<{ id: string; name: string; code?: string }> }>(
+      '/api/colleges'
+    );
+    _collegesCache = res.colleges || [];
+    return _collegesCache;
+  },
+
+  /** Resolve a college_id from a (free-text) college name, case/space-insensitive. */
+  resolveId: async (name?: string | null): Promise<string | null> => {
+    if (!name || !name.trim()) return null;
+    const list = await collegesApi.list();
+    const n = name.trim().toLowerCase();
+    const match = list.find((c) => (c.name || '').trim().toLowerCase() === n);
+    return match ? match.id : null;
+  },
+
+  /**
+   * Authoritative college_id for a customer: the stored structured
+   * `college_id` wins; only when it's missing do we fall back to matching the
+   * free-text college name. This is what every college-specific customer read
+   * must use, so visibility/price/availability always key off the real id.
+   */
+  resolveCustomerCollegeId: async (
+    customer?: { college_id?: string | null; college?: string | null } | null
+  ): Promise<string | null> => {
+    if (customer?.college_id) return customer.college_id;
+    return collegesApi.resolveId(customer?.college);
+  },
+};
+
 // ─── Menu ────────────────────────────────────────────────────────────────────
+
+/** Everything the restaurant menu screen needs in one cacheable unit. */
+export interface MenuBundle {
+  restaurant: Restaurant | null;
+  items: MenuItem[];
+  restaurant_open: boolean;
+  bestsellers: string[];
+}
+
+// Session-lifetime, in-memory cache for menu bundles (display-only; see
+// menuApi.peekBundle / loadBundle). Keyed by restaurant + college so a
+// customer never sees another college's prices/availability.
+// TTL: 2 minutes — peekBundle returns null after expiry, forcing a fresh loadBundle.
+const _bundleCache = new Map<string, MenuBundle>();
+const _bundleCacheTs = new Map<string, number>();
+const BUNDLE_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
+const bundleKey = (restaurantId: string, collegeId: string | null) =>
+  `${restaurantId}|${collegeId ?? ''}`;
+
 export const menuApi = {
-  /** Fetch menu items directly from Supabase (matches RestaurantMenuPage.js) */
-  getMenuItems: async (restaurantId: string) => {
+  /**
+   * Fetch menu items for a restaurant. When `collegeId` is provided, the price
+   * and availability are resolved for THAT college (override else base) by the
+   * backend, so SRM and VIT customers can see different prices / stock for the
+   * same shared item. Without a college it falls back to the direct base read.
+   */
+  getMenuItems: async (restaurantId: string, collegeId?: string | null) => {
+    if (collegeId) {
+      const res = await apiGet<{ success: boolean; items: any[] }>(
+        `/api/restaurant-portal/restaurants/${restaurantId}/menu?collegeId=${encodeURIComponent(collegeId)}`
+      );
+      return res.items ?? [];
+    }
     const { data, error } = await publicSupabase
       .from('menu_items')
       .select('*')
@@ -67,6 +142,28 @@ export const menuApi = {
       .order('category');
     if (error) throw new Error(error.message);
     return data ?? [];
+  },
+
+  /**
+   * Like getMenuItems but also returns the restaurant's per-college Open/Closed
+   * status, so the menu screen can block ordering when the restaurant is closed
+   * for the customer's college. Falls back to open when no college is known.
+   */
+  getMenuWithStatus: async (restaurantId: string, collegeId?: string | null) => {
+    if (collegeId) {
+      const res = await apiGet<{ success: boolean; items: any[]; restaurant_open?: boolean }>(
+        `/api/restaurant-portal/restaurants/${restaurantId}/menu?collegeId=${encodeURIComponent(collegeId)}`
+      );
+      return { items: res.items ?? [], restaurant_open: res.restaurant_open !== false };
+    }
+    const { data, error } = await publicSupabase
+      .from('menu_items')
+      .select('*')
+      .eq('restaurant_id', restaurantId)
+      .eq('is_active', true)
+      .order('category');
+    if (error) throw new Error(error.message);
+    return { items: data ?? [], restaurant_open: true };
   },
 
   getRestaurant: async (restaurantId: string) => {
@@ -79,17 +176,254 @@ export const menuApi = {
     return data;
   },
 
-  /** Search menu items */
+  /**
+   * Best-selling item IDs for a restaurant, ranked by total quantity sold
+   * across completed/delivered orders. Returns [] on any error so callers
+   * can fall back gracefully without breaking the menu screen.
+   */
+  getBestsellers: async (restaurantId: string, limit = 8): Promise<string[]> => {
+    try {
+      const res = await apiGet<{ success: boolean; item_ids: string[] }>(
+        `/api/restaurant-portal/restaurants/${encodeURIComponent(restaurantId)}/bestsellers?limit=${limit}`,
+      );
+      return res.item_ids ?? [];
+    } catch {
+      return [];
+    }
+  },
+
+  /**
+   * Fetch restaurant + menu + bestsellers for the menu screen in one call and
+   * cache the result in memory, keyed by restaurant + college.
+   *
+   * The screen uses a stale-while-revalidate pattern: `peekBundle` paints the
+   * last-seen data instantly on re-open / back-navigation, while `loadBundle`
+   * always refetches in the background so prices and availability stay current.
+   * The cache is display-only — checkout still re-validates prices, college
+   * allocation and availability on the server, so no stale price is ever
+   * charged.
+   */
+  peekBundle: (restaurantId: string, collegeId: string | null): MenuBundle | null => {
+    const key = bundleKey(restaurantId, collegeId);
+    const ts = _bundleCacheTs.get(key);
+    // Return null when the cache entry is expired — loadBundle will fetch fresh.
+    if (!ts || Date.now() - ts > BUNDLE_CACHE_TTL) return null;
+    return _bundleCache.get(key) ?? null;
+  },
+
+  loadBundle: async (restaurantId: string, collegeId: string | null): Promise<MenuBundle> => {
+    const [restaurant, menu, bestsellers] = await Promise.all([
+      menuApi.getRestaurant(restaurantId),
+      menuApi.getMenuWithStatus(restaurantId, collegeId),
+      menuApi.getBestsellers(restaurantId, 8),
+    ]);
+    const bundle: MenuBundle = {
+      restaurant: (restaurant ?? null) as Restaurant | null,
+      items: (menu.items ?? []) as MenuItem[],
+      restaurant_open: menu.restaurant_open !== false,
+      bestsellers: bestsellers ?? [],
+    };
+    const key = bundleKey(restaurantId, collegeId);
+    _bundleCache.set(key, bundle);
+    _bundleCacheTs.set(key, Date.now());
+    return bundle;
+  },
+
+  /** Search menu items by name OR category. */
   searchItems: async (query: string, restaurantId?: string) => {
+    const safe = query.replace(/[%,]/g, ' ').trim();
     let q = publicSupabase
       .from('menu_items')
       .select('*, restaurants(name)')
       .eq('is_active', true)
-      .ilike('name', `%${query}%`);
+      .or(`name.ilike.%${safe}%,category.ilike.%${safe}%`);
     if (restaurantId) q = q.eq('restaurant_id', restaurantId);
     const { data, error } = await q.limit(50);
     if (error) throw new Error(error.message);
     return data ?? [];
+  },
+
+  /**
+   * Distinct food categories for the Home screen, filtered and enriched by
+   * the backend: college-aware, with admin-managed images and ordering.
+   * Falls back to the direct Supabase aggregate (no images) if the backend
+   * endpoint is unavailable.
+   */
+  getCategories: async (
+    limit = 14,
+    collegeId?: string | null,
+  ): Promise<Array<{ name: string; count: number; image_url?: string | null; normalized_name?: string }>> => {
+    // ── Backend (preferred) — college-aware + admin images ─────────────────
+    try {
+      const qs = collegeId ? `?collegeId=${encodeURIComponent(collegeId)}` : '';
+      const res = await apiGet<{
+        success: boolean;
+        categories: Array<{ name: string; item_count: number; image_url: string | null; normalized_name: string }>;
+      }>(`/api/home/categories${qs}`);
+      if (res.success && res.categories.length > 0) {
+        return res.categories
+          .slice(0, limit)
+          .map((c) => ({ name: c.name, count: c.item_count, image_url: c.image_url, normalized_name: c.normalized_name }));
+      }
+    } catch { /* fall through to direct Supabase */ }
+
+    // ── Direct Supabase fallback — fetches images too from home_category_images ──
+    const [itemsRes, imagesRes] = await Promise.all([
+      publicSupabase
+        .from('menu_items')
+        .select('category')
+        .eq('is_active', true)
+        .not('category', 'is', null)
+        .limit(2000),
+      publicSupabase
+        .from('home_category_images')
+        .select('normalized_name, category_name, image_url, display_order, is_active'),
+    ]);
+
+    if (itemsRes.error) throw new Error(itemsRes.error.message);
+
+    // Build image map keyed by normalised category name
+    const imageMap = new Map<string, { image_url: string | null; display_order: number; is_active: boolean }>();
+    for (const row of imagesRes.data ?? []) {
+      imageMap.set(row.normalized_name, {
+        image_url: row.image_url || null,
+        display_order: row.display_order ?? 999,
+        is_active: row.is_active !== false,
+      });
+    }
+
+    const counts = new Map<string, number>();
+    for (const row of itemsRes.data ?? []) {
+      const raw = (row as any).category;
+      if (!raw || typeof raw !== 'string') continue;
+      const name = raw.trim();
+      if (!name) continue;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+
+    return Array.from(counts.entries())
+      .map(([name, count]) => {
+        const norm = name.toLowerCase();
+        const admin = imageMap.get(norm);
+        // Skip categories the admin explicitly disabled
+        if (admin && admin.is_active === false) return null;
+        return {
+          name,
+          count,
+          image_url: admin?.image_url ?? null,
+          normalized_name: norm,
+        };
+      })
+      .filter(Boolean)
+      .sort((a: any, b: any) => {
+        // Admin-ordered categories come first (by display_order), then by count
+        const aOrder = imageMap.get(a.normalized_name)?.display_order ?? 999;
+        const bOrder = imageMap.get(b.normalized_name)?.display_order ?? 999;
+        if (aOrder !== bOrder) return aOrder - bOrder;
+        return b.count - a.count;
+      })
+      .slice(0, limit) as Array<{ name: string; count: number; image_url: string | null; normalized_name: string }>;
+  },
+
+  /**
+   * College-aware unified search via the backend.
+   * Returns restaurants AND items that are available to the given college,
+   * with college-specific prices. Filters out closed/disabled restaurants and
+   * out-of-stock items server-side so the client never needs to filter.
+   */
+  searchAll: async (
+    query: string,
+    collegeId?: string | null,
+    type: 'all' | 'restaurants' | 'items' = 'all',
+  ): Promise<{ restaurants: Restaurant[]; items: SearchItem[] }> => {
+    const qs = new URLSearchParams({ q: query, type });
+    if (collegeId) qs.set('collegeId', collegeId);
+    const res = await apiGet<{
+      success: boolean;
+      restaurants: Restaurant[];
+      items: SearchItem[];
+    }>(`/api/restaurant-portal/search?${qs.toString()}`);
+    return {
+      restaurants: res.restaurants ?? [],
+      items: res.items ?? [],
+    };
+  },
+
+  /**
+   * All in-stock, available items for a category, filtered by college.
+   * Used by the category results screen.
+   */
+  getCategoryItems: async (
+    categoryName: string,
+    collegeId?: string | null,
+  ): Promise<SearchItem[]> => {
+    const name = (categoryName || '').trim();
+    if (!name) return [];
+
+    // ── Backend (preferred) — college-aware pricing + availability ─────────
+    try {
+      const qs = new URLSearchParams({ category: name });
+      if (collegeId) qs.set('collegeId', collegeId);
+      const res = await apiGet<{ success: boolean; items: SearchItem[] }>(
+        `/api/restaurant-portal/restaurants/category-items?${qs.toString()}`,
+      );
+      if (res.success && (res.items?.length ?? 0) > 0) return res.items;
+      // If the backend responds successfully with an empty list we still fall
+      // through to the direct read below — the dedicated endpoint may be absent
+      // on an older deployment, in which case it can return nothing.
+    } catch { /* fall through to direct Supabase read */ }
+
+    // ── Direct Supabase fallback — resilient when the backend route is
+    //    unavailable (older deployment) or errors. Shows all in-stock,
+    //    active items for the category from open restaurants. College-specific
+    //    pricing/allocation is not applied here (degraded, read-only path). ──
+    try {
+      const { data, error } = await publicSupabase
+        .from('menu_items')
+        .select(
+          'id, name, description, category, image_url, is_veg, in_stock, price, restaurant_id, ' +
+          'restaurants!inner(id, name, is_active, restaurant_available, badge_url, image_url, delivery_time_min, delivery_time_max, rating, rating_count)'
+        )
+        .eq('is_active', true)
+        .eq('in_stock', true)
+        .ilike('category', name)
+        .eq('restaurants.is_active', true)
+        .eq('restaurants.restaurant_available', true)
+        .order('name', { ascending: true })
+        .limit(200);
+
+      if (error) throw new Error(error.message);
+
+      return (data ?? []).map((it: any): SearchItem => {
+        const r = Array.isArray(it.restaurants) ? it.restaurants[0] : it.restaurants;
+        return {
+          id: it.id,
+          name: it.name,
+          description: it.description,
+          category: it.category,
+          image_url: it.image_url,
+          is_veg: it.is_veg,
+          in_stock: it.in_stock !== false,
+          price: it.price,
+          restaurant_id: it.restaurant_id,
+          college_open: r ? r.restaurant_available !== false : false,
+          restaurants: r
+            ? {
+                id: r.id,
+                name: r.name,
+                badge_url: r.badge_url,
+                image_url: r.image_url,
+                delivery_time_min: r.delivery_time_min,
+                delivery_time_max: r.delivery_time_max,
+                rating: r.rating,
+                rating_count: r.rating_count,
+              }
+            : null,
+        };
+      });
+    } catch {
+      return [];
+    }
   },
 
   searchRestaurants: async (query: string) => {
@@ -115,6 +449,21 @@ export const ordersApi = {
   // Returns { success, data: Order[] }
   getMyOrders: (customerId: string, token: string) =>
     apiGet<{ success: boolean; data: any[] }>(`/api/orders/customer/${customerId}`, token),
+
+  /**
+   * Convenience: fetch a single order from the customer's order list by ID.
+   * No single-order endpoint exists on the backend — this filters the full list.
+   * Returns null when the order is not found or on error.
+   */
+  getOrderById: async (customerId: string, orderId: string, token: string): Promise<any | null> => {
+    try {
+      const res = await ordersApi.getMyOrders(customerId, token);
+      if (!res.success) return null;
+      return (res.data ?? []).find((o: any) => o.id === orderId) ?? null;
+    } catch {
+      return null;
+    }
+  },
 };
 
 // ─── Single Order — no dedicated endpoint; fetch from customer list ───────────
@@ -149,21 +498,152 @@ export const streakApi = {
 };
 
 // ─── Wallet ───────────────────────────────────────────────────────────────────
+// All money math is server-side (lib/walletService). The app only renders what
+// the backend returns — it never computes or fabricates a balance/amount.
 export const walletApi = {
   getWallet: (token: string) =>
     apiGet<{ success: boolean; wallet: WalletSummary }>('/api/wallet', token),
 
+  /** @param limit max 200 */
+  getTransactions: (token: string, limit = 50) =>
+    apiGet<{ success: boolean; transactions: WalletTransaction[] }>(`/api/wallet/transactions?limit=${limit}`, token),
+
   getRewards: (token: string) =>
     apiGet<{ success: boolean; rewards: WalletReward[] }>('/api/wallet/rewards', token),
 
+  /**
+   * Ensure a scratch-card reward exists for `orderId` (creates one if the
+   * backend hasn't generated it yet) and return it.  Used by the post-order
+   * scratch-card experience so the card is ready the moment the success
+   * animation finishes.  Amount is hidden (null) until the customer scratches.
+   */
+  getRewardByOrder: (orderId: string, token: string) =>
+    apiGet<{ success: boolean; reward: WalletReward | null }>(`/api/wallet/rewards/by-order/${orderId}`, token),
+
   claimReward: (rewardId: string, token: string) =>
-    apiPost<{ success: boolean; amount: number; message: string }>(`/api/wallet/rewards/${rewardId}/claim`, {}, token),
+    apiPost<ClaimRewardResult>(`/api/wallet/rewards/${rewardId}/claim`, {}, token),
 };
 
 // ─── Delivery Availability ────────────────────────────────────────────────────
 export const deliveryApi = {
   checkAvailability: () =>
     apiGet<{ available: boolean; reason?: string; slots?: DeliverySlotInfo }>('/api/delivery-availability'),
+};
+
+// ─── Partner Availability (Block + Room Delivery) ─────────────────────────────
+// Called at checkout to check whether a delivery partner is available before
+// the customer commits to placing an order.
+//
+// Block Delivery: any active+online partner qualifies (no gender restriction).
+// Room Delivery:  partner gender must match the selected hostel's gender.
+//
+// The backend enforces this again at order creation — this pre-flight check is
+// to give the customer early, accurate feedback before they enter the payment flow.
+export const partnerAvailabilityApi = {
+  /**
+   * Check if an eligible delivery partner is available.
+   *
+   * @param deliveryType  'block' | 'room'
+   * @param hostelType    'boys' | 'girls'  — required when deliveryType='room'
+   * @returns { available: boolean, message?: string }
+   */
+  check: (
+    deliveryType: 'block' | 'room',
+    hostelType?: 'boys' | 'girls',
+  ): Promise<{ success: boolean; available: boolean; message?: string }> => {
+    const params = new URLSearchParams({ deliveryType });
+    if (deliveryType === 'room' && hostelType) params.set('hostelType', hostelType);
+    return apiGet<{ success: boolean; available: boolean; message?: string }>(
+      `/api/delivery/partner-availability?${params.toString()}`,
+    );
+  },
+};
+
+// ─── Delivery Blocks (Block Delivery) ─────────────────────────────────────────
+// GET /api/delivery/blocks?collegeId= returns the per-college block list from
+// the delivery_blocks table (migration 023). Used by the customer checkout to
+// show selectable block options and display the preview fee; the backend
+// recomputes the ACTUAL charge at order creation from the same table.
+//
+// Strategy:
+//   1. Direct Supabase query — delivery_blocks has a public read policy so the
+//      anon key can SELECT it directly (no backend round-trip needed).
+//   2. Backend API fallback — in case the Supabase table is not yet reachable.
+//   3. Hardcoded seed fallback — if migration 023 hasn't been applied yet the
+//      table is empty; return the seeded SRM University AP blocks so the UI
+//      always shows something usable.
+export interface DeliveryBlock {
+  id: string;
+  name: string;
+  fee_upto: number;
+  fee_above: number;
+  packet_threshold: number;
+  is_active: boolean;
+  sort_order: number;
+}
+
+/** Default SRM University AP college UUID (see migration 023 seed). */
+const SRM_COLLEGE_ID = '00000000-0000-0000-0000-0000000000a1';
+
+/** Static fallback blocks (mirrors migration 023 seed) used when the DB table
+ *  is not yet populated.  The backend still recomputes actual charges at order
+ *  creation, so these are display-only placeholders. */
+const FALLBACK_BLOCKS: DeliveryBlock[] = [
+  { id: 'fb-v',   name: 'V-Block',   fee_upto:  9, fee_above: 19, packet_threshold: 4, is_active: true, sort_order: 1 },
+  { id: 'fb-sr',  name: 'SR-Block',  fee_upto:  9, fee_above: 19, packet_threshold: 4, is_active: true, sort_order: 2 },
+  { id: 'fb-xl',  name: 'X-Lab',     fee_upto:  9, fee_above: 19, packet_threshold: 4, is_active: true, sort_order: 3 },
+  { id: 'fb-cv',  name: 'CV Raman',  fee_upto: 19, fee_above: 29, packet_threshold: 4, is_active: true, sort_order: 4 },
+  { id: 'fb-nab', name: 'NAB',       fee_upto: 19, fee_above: 29, packet_threshold: 4, is_active: true, sort_order: 5 },
+];
+
+export const blocksApi = {
+  getBlocks: async (collegeId?: string | null): Promise<{ success: boolean; blocks: DeliveryBlock[] }> => {
+    const cid = collegeId || SRM_COLLEGE_ID;
+
+    // ── 1. Supabase direct query (public read policy on delivery_blocks) ────
+    try {
+      const { data, error } = await publicSupabase
+        .from('delivery_blocks')
+        .select('id, name, fee_upto, fee_above, packet_threshold, is_active, sort_order')
+        .eq('college_id', cid)
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true });
+      if (!error && Array.isArray(data)) {
+        // Return whatever the DB has (may be empty — that's correct for colleges
+        // with no blocks configured). Do NOT fall through to SRM fallback.
+        if (data.length > 0) {
+          return { success: true, blocks: data as DeliveryBlock[] };
+        }
+        // DB query succeeded but returned empty — this college has no blocks.
+        // Only use static fallback if this IS the SRM college (migration 023 seed
+        // may not yet be applied). For all other colleges an empty list is correct.
+        if (cid !== SRM_COLLEGE_ID) {
+          return { success: true, blocks: [] };
+        }
+      }
+    } catch { /* fall through */ }
+
+    // ── 2. Backend API fallback ────────────────────────────────────────────
+    try {
+      const result = await apiGet<{ success: boolean; blocks: DeliveryBlock[] }>(
+        `/api/delivery/blocks?collegeId=${encodeURIComponent(cid)}`,
+      );
+      if (result.success) {
+        // Backend correctly returns only this college's blocks (empty is fine).
+        if (result.blocks.length > 0 || cid !== SRM_COLLEGE_ID) {
+          return result;
+        }
+      }
+    } catch { /* fall through */ }
+
+    // ── 3. Static seed fallback — ONLY for SRM when migration 023 not yet applied ──
+    // For Amrita / VIT with no configured blocks we return empty; the customer
+    // app shows the proper "No Block Delivery available" message.
+    if (cid === SRM_COLLEGE_ID) {
+      return { success: true, blocks: FALLBACK_BLOCKS };
+    }
+    return { success: true, blocks: [] };
+  },
 };
 
 // ─── Room Delivery Order Creation ─────────────────────────────────────────────
@@ -207,6 +687,47 @@ export const checkoutApi = {
   /** COD step 2: verify the advance payment and create the COD order. */
   verifyCod: (payload: RazorpayVerifyPayload & { customer_id?: string }, token: string) =>
     apiPost<CodVerifyResult>('/api/payment/verify-foods-cod-advance', payload, token),
+};
+
+// ─── College-wise Ordering Slots ──────────────────────────────────────────────
+// Reuses the existing public slot system (slot_templates → slot_instances).
+// GET /api/slots?collegeId=&restaurantId=&days= returns the ADMIN-configured
+// slots for that college only — never hardcoded timings. Availability and
+// capacity are recomputed server-side; the DB trigger is the final authority at
+// order creation.
+export interface CustomerSlotAvailability {
+  roomBoys: boolean;
+  roomGirls: boolean;
+  block: boolean;
+}
+export interface CustomerSlot {
+  id: string;            // slot_instance_id — what the order stores
+  date: string;          // 'YYYY-MM-DD'
+  startTs: string;
+  endTs: string;
+  label: string;         // e.g. "12:00 PM – 1:00 PM"
+  availability: CustomerSlotAvailability;
+  bookable: boolean;
+  capacityRemaining: number | null;
+}
+export interface SlotsResult {
+  success: boolean;
+  collegeId: string;
+  scheduled: CustomerSlot[];
+  anyScheduledBookable: boolean;
+  availableNow?: {
+    restaurantOpen: boolean; roomBoys: boolean; roomGirls: boolean; block: boolean; normal: boolean;
+  };
+}
+export const slotsApi = {
+  /** Admin-configured slots for the selected college (chronological). */
+  getSlots: (opts: { collegeId?: string | null; restaurantId?: string | null; days?: number }) => {
+    const params = new URLSearchParams();
+    params.set('days', String(opts.days ?? 7));
+    if (opts.restaurantId) params.set('restaurantId', opts.restaurantId);
+    if (opts.collegeId) params.set('collegeId', opts.collegeId);
+    return apiGet<SlotsResult>(`/api/slots?${params.toString()}`);
+  },
 };
 
 // ─── Coupons ──────────────────────────────────────────────────────────────────
@@ -256,14 +777,20 @@ export interface Restaurant {
   location?: string;
   restaurant_available?: boolean;
   is_active?: boolean;
+  /** Per-college Open/Closed (owner toggle) for the customer's selected college. */
+  college_open?: boolean;
   rating?: number;
   rating_count?: number;
   image_url?: string;
+  badge_url?: string;
   banner_url?: string;
   owner_phone?: string;
   description?: string;
   min_order?: number;
   avg_delivery_time?: string;
+  /** Backend returns these as separate numbers; derived delivery time display */
+  delivery_time_min?: number;
+  delivery_time_max?: number;
 }
 
 export interface VendorInfo {
@@ -329,10 +856,46 @@ export interface WalletSummary {
 
 export interface WalletReward {
   id: string;
-  status: 'pending' | 'claimed' | 'credited' | 'void';
-  amount?: number;
-  order_id: string;
-  created_at: string;
+  /** pending (unscratched) | scratched | credited | void */
+  status: 'pending' | 'scratched' | 'credited' | 'void';
+  /** null while still pending — the backend never leaks an unscratched amount. */
+  amount: number | null;
+  orderId: string;
+  orderNumber?: string;
+  vendorName?: string;
+  rewardTier?: string;
+  isFirstOrder?: boolean;
+  deliveredAt?: string | null;
+  createdAt: string;
+  scratchedAt?: string | null;
+}
+
+export interface WalletTransaction {
+  id: string;
+  orderId?: string | null;
+  rewardId?: string | null;
+  /** credit | debit | cashback | refund | hold | release (server-defined). */
+  type: string;
+  amount: number;
+  balanceBefore?: number;
+  balanceAfter?: number;
+  description?: string;
+  status?: string;
+  createdAt: string;
+}
+
+export interface ClaimRewardResult {
+  success: boolean;
+  amount: number;
+  rewardStatus?: WalletReward['status'];
+  credited?: boolean;
+  pendingDelivery?: boolean;
+  void?: boolean;
+  newBalance?: number;
+  unlocked?: boolean;
+  alreadyClaimed?: boolean;
+  isFirstOrder?: boolean;
+  message: string;
 }
 
 export interface DeliverySlotInfo {
@@ -405,6 +968,38 @@ export interface PaymentVerifyResult {
   message?: string;
 }
 
+/** A menu item returned by the unified search or category-items endpoint. */
+export interface SearchItem {
+  id: string;
+  name: string;
+  description?: string;
+  category: string;
+  image_url?: string;
+  is_veg: boolean;
+  in_stock: boolean;
+  price: number;
+  restaurant_id: string;
+  college_open?: boolean;
+  restaurants?: {
+    id: string;
+    name: string;
+    badge_url?: string;
+    image_url?: string;
+    delivery_time_min?: number;
+    delivery_time_max?: number;
+    rating?: number;
+    rating_count?: number;
+  } | null;
+}
+
+/** Admin-managed category entry returned by GET /api/home/categories. */
+export interface HomeCategory {
+  name: string;
+  normalized_name: string;
+  image_url: string | null;
+  display_order: number;
+  item_count: number;
+}
 /**
  * Checkout request — identical in shape to the website's create-order /
  * foods-cod-initiate body. `deliveryMode` (WHEN) and `deliveryType` (WHERE) are
@@ -425,6 +1020,13 @@ export interface CheckoutPayload {
   deliveryBlock?: string | null;
   roomDeliveryCharge?: number;
   couponCode?: string | null;
+  /** Customer's selected college — backend validates it against the
+   *  restaurant's allocation and stores it on the order. */
+  collegeId?: string | null;
+  /** Slot delivery: 'scheduled' (a college slot_instance) or 'available_now'. */
+  orderMode?: 'scheduled' | 'available_now';
+  /** The booked college slot_instance id (null for Instant/Available-Now). */
+  slotInstanceId?: string | null;
 }
 
 /** POST /api/payment/create-order response (prepaid). */
@@ -447,6 +1049,14 @@ export interface CodInitiateResult {
   codAdvance?: number;      // advance collected online
   message?: string;
   error_code?: string;
+  /**
+   * Direct COD order: returned when the admin has disabled COD advance for
+   * this college OR the calculated advance is ₹0.
+   * When true, NO Razorpay payment is required — navigate straight to the
+   * order confirmation screen using `orderId`.
+   */
+  freeAdvance?: boolean;
+  orderId?: string;         // set when freeAdvance === true
 }
 
 /** POST /api/payment/verify-foods-cod-advance response. */
@@ -456,3 +1066,78 @@ export interface CodVerifyResult {
   codAdvance?: number;
   message?: string;
 }
+
+// ─── Campus Pricing Config ─────────────────────────────────────────────────────
+// Customer-facing read of charge_config.  All amounts come from the backend
+// (never hardcoded in the app).  Used by the cart/checkout screen to render
+// accurate fee breakdowns with FREE strikethrough for ₹0 charges, and to
+// compute the customer savings summary.
+export interface CollegePricingConfig {
+  // Delivery fees
+  normal_delivery_fee:        number;
+  room_delivery_fee_standard: number;
+  room_delivery_fee_premium:  number;
+  // Per-college Room Delivery enabled flag (migration 040).
+  // When false, customers cannot place room-delivery orders for this college.
+  room_delivery_enabled:      boolean;
+  // Platform fee (prepaid only)
+  platform_fee:               number;
+  platform_fee_enabled:       boolean;
+  // COD advance
+  cod_advance_enabled:        boolean;
+  cod_flat_amount:            number;
+  cod_flat_threshold:         number;
+  cod_percent:                number;
+  // GST + handling (usually off)
+  gst_enabled:                boolean;
+  gst_percent:                number;
+  gst_applies_to:             string;
+  handling_enabled:           boolean;
+  handling_amount:            number;
+  // Reference/list amounts for FREE strikethrough display
+  platform_fee_ref:           number;
+  cod_advance_ref:            number;
+  normal_delivery_fee_ref:    number;
+  room_delivery_fee_ref:      number;
+}
+
+/** Hard-coded defaults that mirror pricing.js constants.  Used as a fallback
+ *  when the backend is unreachable so the checkout never breaks. */
+export const DEFAULT_PRICING_CONFIG: CollegePricingConfig = {
+  normal_delivery_fee:        0,
+  room_delivery_fee_standard: 19,
+  room_delivery_fee_premium:  29,
+  room_delivery_enabled:      true,
+  platform_fee:               9,
+  platform_fee_enabled:       true,
+  cod_advance_enabled:        true,
+  cod_flat_amount:            9,
+  cod_flat_threshold:         500,
+  cod_percent:                0.04,
+  gst_enabled:                false,
+  gst_percent:                0,
+  gst_applies_to:             'food_subtotal',
+  handling_enabled:           false,
+  handling_amount:            0,
+  platform_fee_ref:           9,
+  cod_advance_ref:            9,
+  normal_delivery_fee_ref:    0,
+  room_delivery_fee_ref:      29,
+};
+
+export const pricingApi = {
+  /**
+   * Load the college's price config from the backend.
+   * Returns the full charge_config row (delivery fees, platform fee, COD
+   * advance, reference amounts for FREE display).
+   * Falls back to DEFAULT_PRICING_CONFIG on any error so checkout never blocks.
+   */
+  getCollegeConfig: async (collegeId?: string | null): Promise<CollegePricingConfig> => {
+    try {
+      const path = `/api/pricing/public-config${collegeId ? `?collegeId=${encodeURIComponent(collegeId)}` : ''}`;
+      const res = await apiGet<{ success: boolean; config: CollegePricingConfig }>(path);
+      if (res.success && res.config) return { ...DEFAULT_PRICING_CONFIG, ...res.config };
+    } catch { /* fall through */ }
+    return { ...DEFAULT_PRICING_CONFIG };
+  },
+};
