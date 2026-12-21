@@ -29,9 +29,17 @@
         },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https://*.r2.dev https://*.r2.cloudflarestorage.com https://cdn-icons-png.flaticon.com; connect-src 'self' https://niva-backend.vercel.app https://niva-backend.orangedune-d5de05d4.eastasia.azurecontainerapps.io https://nznofcpwjlidmlbkvwtg.supabase.co wss://nznofcpwjlidmlbkvwtg.supabase.co https://*.r2.dev https://*.r2.cloudflarestorage.com https://api.razorpay.com https://lumberjack.razorpay.com; frame-src https://api.razorpay.com https://checkout.razorpay.com; worker-src 'self' blob:; base-uri 'self'; object-src 'none'"
+          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https://*.r2.dev https://*.r2.cloudflarestorage.com https://cdn-icons-png.flaticon.com https://images.nivaa.site; connect-src 'self' https://niva-backend.orangedune-d5de05d4.eastasia.azurecontainerapps.io https://nznofcpwjlidmlbkvwtg.supabase.co wss://nznofcpwjlidmlbkvwtg.supabase.co https://*.r2.dev https://*.r2.cloudflarestorage.com https://images.nivaa.site https://api.razorpay.com https://lumberjack.razorpay.com; frame-src https://api.razorpay.com https://checkout.razorpay.com; worker-src 'self' blob:; base-uri 'self'; object-src 'none'"
         }
       ]
+    }
+  ],
+  "redirects": [
+    {
+      "source": "/(.*)",
+      "has": [{ "type": "host", "value": "www.nivaa.site" }],
+      "destination": "https://nivaa.site/$1",
+      "permanent": true
     }
   ],
   "rewrites": [

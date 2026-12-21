@@ -646,12 +646,18 @@ function CartCheckoutScreen() {
     if (!session) { router.push('/(auth)/login'); return; }
     if (!customer || items.length === 0) return;
     if (placingRef.current || loading) return;  // Guard duplicate taps
-    if (!await validateSelection()) return;
+    // ── Immediate feedback — button responds on first frame ───────────────
+    // Lock the button and start the spinner BEFORE the partner-availability
+    // network check so the UI never appears frozen while validateSelection runs.
     placingRef.current = true;
-    // Immediate haptic on tap — fires before the network round-trip
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setLoading(true);
     try {
+      if (!await validateSelection()) {
+        placingRef.current = false;
+        setLoading(false);
+        return;
+      }
       const payload = buildPayload();
       if (paymentMethod === 'cod') await placeCodOrder(payload);
       else await placeOnlineOrder(payload);

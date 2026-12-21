@@ -7,7 +7,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   View, Text, ScrollView, RefreshControl, TouchableOpacity,
   StyleSheet, Dimensions, Linking, NativeSyntheticEvent, NativeScrollEvent,
-  Animated,
+  Animated, ActivityIndicator,
 } from 'react-native';
 import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -204,15 +204,20 @@ function RestaurantSkeleton() {
 }
 
 // ─── Main screen ──────────────────────────────────────────────────────────────
+const INITIAL_PAGE_SIZE = 8;   // restaurants shown before first "Load more"
+const PAGE_SIZE = 6;           // restaurants loaded per subsequent batch
+
 export default function HomeScreen() {
   const { session, customer } = useCustomerStore();
   const { selectedAddress, selectAddress, clearSelectedAddress, hydrated } = useSelectedAddress();
   const { gender } = useProfilePrefs();
 
-  const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
+  const [allRestaurants, setAllRestaurants] = useState<Restaurant[]>([]);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_PAGE_SIZE);
   const [banners, setBanners] = useState<HeroBanner[]>([]);
   const [categories, setCategories] = useState<Array<{ name: string; count: number; image_url?: string | null; normalized_name?: string }>>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [bannerIdx, setBannerIdx] = useState(0);
   const [showAddressPicker, setShowAddressPicker] = useState(false);
@@ -241,18 +246,19 @@ export default function HomeScreen() {
         bannersApi.getBanners('foods', collegeId).catch(() => ({ success: false, banners: [] })),
         menuApi.getCategories(14, collegeId).catch(() => []),
       ]);
-      if (restRes.success) setRestaurants(restRes.restaurants ?? []);
+      if (restRes.success) {
+        setAllRestaurants(restRes.restaurants ?? []);
+        setVisibleCount(INITIAL_PAGE_SIZE); // reset pager on fresh load
+      }
       if (bannerRes.success) setBanners(bannerRes.banners ?? []);
       setCategories(cats);
 
-      // Warm the cache for above-the-fold imagery (banners + first restaurant
-      // covers + category chips) so they're decoded by the time they scroll in,
-      // instead of each cell starting its own download on first appearance.
+      // Warm the image cache for above-the-fold content only.
       const restList = restRes.success ? (restRes.restaurants ?? []) : [];
       const bannerList = bannerRes.success ? (bannerRes.banners ?? []) : [];
       prefetchImages([
         ...bannerList.map((b) => b.image_url),
-        ...restList.slice(0, 8).map((r) => r.image_url || r.banner_url || r.badge_url),
+        ...restList.slice(0, INITIAL_PAGE_SIZE).map((r) => r.image_url || r.banner_url || r.badge_url),
         ...cats.slice(0, 10).map((c) => c.image_url),
       ]);
     } catch { /* keep previous data */ }
@@ -299,17 +305,33 @@ export default function HomeScreen() {
   const onRefresh = () => { setRefreshing(true); load(true); };
 
   // Sort: open restaurants first (by rating desc), then closed (by rating desc).
-  // This runs client-side so the ordering is correct even if the Vercel
-  // backend hasn't been updated.
   const sortedRestaurants = useMemo(() => {
-    if (restaurants.length === 0) return restaurants;
-    return [...restaurants].sort((a, b) => {
+    if (allRestaurants.length === 0) return allRestaurants;
+    return [...allRestaurants].sort((a, b) => {
       const aOpen = a.restaurant_available !== false && a.college_open !== false;
       const bOpen = b.restaurant_available !== false && b.college_open !== false;
-      if (aOpen !== bOpen) return bOpen ? 1 : -1;          // open first
-      return (Number(b.rating) || 0) - (Number(a.rating) || 0); // higher rating first
+      if (aOpen !== bOpen) return bOpen ? 1 : -1;
+      return (Number(b.rating) || 0) - (Number(a.rating) || 0);
     });
-  }, [restaurants]);
+  }, [allRestaurants]);
+
+  // Slice the visible batch. useMemo avoids re-slicing on every render.
+  const visibleRestaurants = useMemo(
+    () => sortedRestaurants.slice(0, visibleCount),
+    [sortedRestaurants, visibleCount],
+  );
+  const hasMore = visibleCount < sortedRestaurants.length;
+
+  // Load the next page when the user scrolls near the end of the list.
+  const loadMore = useCallback(() => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    // Defer one frame so the scroll gesture completes cleanly.
+    requestAnimationFrame(() => {
+      setVisibleCount((c) => Math.min(c + PAGE_SIZE, sortedRestaurants.length));
+      setLoadingMore(false);
+    });
+  }, [loadingMore, hasMore, sortedRestaurants.length]);
 
   const onBannerScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
     const i = Math.round(e.nativeEvent.contentOffset.x / BANNER_W);
@@ -369,6 +391,11 @@ export default function HomeScreen() {
         scrollEventThrottle={16}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#000" />}
         contentContainerStyle={s.scroll}
+        onScroll={(e) => {
+          const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
+          const nearBottom = layoutMeasurement.height + contentOffset.y >= contentSize.height - 300;
+          if (nearBottom) loadMore();
+        }}
       >
         {/* What's on your mind — first item, so it scrolls up under the search
             bar on scroll-down and comes back on scroll-up (native scrolling). */}
@@ -432,7 +459,18 @@ export default function HomeScreen() {
           </View>
         ) : (
           <View style={s.list}>
-            {sortedRestaurants.map((r) => <RestaurantCard key={r.id} restaurant={r} />)}
+            {visibleRestaurants.map((r) => <RestaurantCard key={r.id} restaurant={r} />)}
+          </View>
+        )}
+
+        {/* Load-more spinner / end-of-list indicator */}
+        {hasMore && (
+          <View style={{ alignItems: 'center', paddingVertical: 16 }}>
+            {loadingMore
+              ? <ActivityIndicator color="#9CA3AF" size="small" />
+              : <TouchableOpacity onPress={loadMore} activeOpacity={0.7} style={s.loadMoreBtn}>
+                  <Text style={s.loadMoreText}>Load more</Text>
+                </TouchableOpacity>}
           </View>
         )}
 
@@ -517,4 +555,10 @@ const s = StyleSheet.create({
   emptyWrap: { alignItems: 'center', paddingVertical: 56, paddingHorizontal: 40, gap: 10 },
   emptyTitle: { fontFamily: theme.fonts.bold, fontSize: 17, color: '#374151' },
   emptySub: { fontFamily: theme.fonts.regular, fontSize: 13.5, color: '#9CA3AF', textAlign: 'center', lineHeight: 20 },
+  loadMoreBtn: {
+    paddingHorizontal: 24, paddingVertical: 10,
+    borderRadius: 20, backgroundColor: '#F3F4F6',
+    borderWidth: 1, borderColor: '#E5E7EB',
+  },
+  loadMoreText: { fontFamily: theme.fonts.medium, fontSize: 13, color: '#6B7280' },
 });
