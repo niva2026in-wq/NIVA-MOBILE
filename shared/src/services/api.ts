@@ -152,6 +152,26 @@ const put = <T>(path: string, body: unknown, token?: string) =>
 const del = <T>(path: string, body?: unknown, token?: string) =>
   request<T>(path, { method: 'DELETE', body: body ? JSON.stringify(body) : undefined }, token);
 
+/**
+ * Authenticated request helper exposed for app-specific API wrappers that need
+ * the SAME transport guarantees as the pre-built *Api objects above —
+ * specifically the customer app's `nivaApi`, which previously used its own bare
+ * `fetch` and therefore never participated in the shared `401 → refresh → retry`
+ * recovery. That gap made the Wallet/Streak screens fail permanently the moment
+ * the ~1h Supabase access token expired (surfacing as a generic "check your
+ * connection" error) even though a valid refresh token was available.
+ *
+ * Behaves exactly like the internal `request`: attaches the bearer token,
+ * transparently refreshes + retries once on 401 (via the registered
+ * setAuthRefresher), backs off on 429, parses JSON, and throws an Error
+ * carrying `.status` and `.data` on a non-OK response.
+ */
+export const apiRequest = <T>(
+  path: string,
+  options: RequestInit = {},
+  token?: string,
+): Promise<T> => request<T>(path, options, token);
+
 // ─── Restaurant Portal APIs ───────────────────────────────────────────────────
 
 export const restaurantApi = {
@@ -199,6 +219,60 @@ export const restaurantApi = {
       token
     ),
 
+  /**
+   * Update the price of a menu item.
+   * Server-side ownership check ensures only the item's restaurant can edit.
+   * Existing orders are unaffected — they store price snapshots at checkout.
+   */
+  updateMenuItemPrice: (itemId: string, price: number, token: string) =>
+    put<{ success: boolean; item: MenuItem }>(
+      `/api/restaurant-portal/menu/${itemId}/price`,
+      { price },
+      token
+    ),
+
+  /**
+   * Create a new menu item for the authenticated owner's restaurant.
+   * The server associates it with the owner's restaurant (never a client id)
+   * and creates it active + in-stock by default.
+   */
+  createMenuItem: (
+    payload: {
+      name: string;
+      description?: string | null;
+      category: string;
+      price: number;
+      is_veg?: boolean;
+      image_url?: string | null;
+      in_stock?: boolean;
+    },
+    token: string
+  ) =>
+    post<{ success: boolean; item: MenuItem }>('/api/restaurant-portal/menu', payload, token),
+
+  /**
+   * Edit an existing menu item's details. Only the provided fields change.
+   * Ownership is enforced server-side; existing orders keep their price snapshot.
+   */
+  updateMenuItem: (
+    itemId: string,
+    updates: Partial<{
+      name: string;
+      description: string | null;
+      category: string;
+      price: number;
+      is_veg: boolean;
+      image_url: string | null;
+      in_stock: boolean;
+    }>,
+    token: string
+  ) =>
+    put<{ success: boolean; item: MenuItem }>(
+      `/api/restaurant-portal/menu/${itemId}`,
+      updates,
+      token
+    ),
+
   getRestaurant: (token: string) =>
     get<{ success: boolean; restaurant: Restaurant }>('/api/restaurant-portal/restaurant', token),
 
@@ -215,12 +289,252 @@ export const restaurantApi = {
       token
     ),
 
+  /**
+   * Colleges this restaurant is allocated to (read-only — allocation is admin
+   * controlled). `allocated` are the active allocations; `all` lists every
+   * active college flagged so the Profile can render "Active" vs "Not Allocated".
+   */
+  getColleges: (token: string) =>
+    get<{
+      success: boolean;
+      allocated: Array<{ college_id: string; name: string; code: string | null; is_active: boolean; is_open?: boolean }>;
+      all: Array<{ college_id: string; name: string; code: string | null; allocated: boolean }>;
+    }>('/api/restaurant-portal/colleges', token),
+
+  /**
+   * Open/close THIS restaurant for ONE allocated college (owner toggle).
+   * The backend rejects (403) if admin has disabled the allocation.
+   */
+  setCollegeAvailability: (collegeId: string, isOpen: boolean, token: string) =>
+    put<{ success: boolean; college_id: string; is_open: boolean }>(
+      `/api/restaurant-portal/colleges/${collegeId}/availability`,
+      { is_open: isOpen },
+      token
+    ),
+
+  /**
+   * Menu for ONE college with price + availability resolved (override else the
+   * shared-menu default). `has_override` / `base_*` let the UI show inherited
+   * vs overridden. Owner must be allocated to the college.
+   */
+  getCollegeMenu: (token: string, collegeId: string) =>
+    get<{
+      success: boolean;
+      collegeId: string;
+      items: Array<MenuItem & {
+        base_price: number; base_in_stock: boolean;
+        has_override: boolean; override_price: number | null; override_available: boolean | null;
+      }>;
+    }>(`/api/restaurant-portal/menu/college?collegeId=${encodeURIComponent(collegeId)}`, token),
+
+  /** Set the college-specific price override for one item (base price untouched). */
+  setCollegeItemPrice: (itemId: string, collegeId: string, price: number, token: string) =>
+    put<{ success: boolean; override: any }>(
+      `/api/restaurant-portal/menu/${itemId}/college-price`,
+      { collegeId, price },
+      token
+    ),
+
+  /** Set the college-specific availability override for one item. */
+  setCollegeItemStock: (itemId: string, collegeId: string, inStock: boolean, token: string) =>
+    put<{ success: boolean; override: any }>(
+      `/api/restaurant-portal/menu/${itemId}/college-stock`,
+      { collegeId, in_stock: inStock },
+      token
+    ),
+
   getEarnings: (token: string) =>
     get<{ success: boolean; earnings: any }>('/api/restaurant-portal/earnings', token),
 
-  getAnalytics: (token: string) =>
-    get<{ success: boolean; analytics: any }>('/api/restaurant-portal/analytics', token),
+  /** College-scoped business analytics. period: '7d'|'30d'|'overall'. */
+  getAnalytics: (token: string, period: string = 'overall', collegeId: string = 'all') =>
+    get<{
+      success: boolean;
+      period: string;
+      collegeId: string;
+      analytics: {
+        orders: { total: number; delivered: number; cancelled: number; rejected: number; active: number };
+        sales: { restaurantSales: number; grossFoodValue: number; avgOrderValue: number; note: string };
+        cancellation: { cancelled: number; rejected: number; rate: number };
+        collegeBreakdown: Array<{ college_id: string | null; name: string; orders: number; delivered: number; sales: number }>;
+        dailyTrend: Array<{ date: string; orders: number; delivered: number }>;
+      };
+    }>(`/api/restaurant-portal/analytics?period=${encodeURIComponent(period)}&collegeId=${encodeURIComponent(collegeId)}`, token),
+
+  /** College-wise rankings by TOTAL ORDERS RECEIVED vs co-allocated restaurants. */
+  getRankings: (token: string, period: string = 'overall') =>
+    get<{
+      success: boolean;
+      period: string;
+      colleges: Array<{
+        college_id: string;
+        college_name: string;
+        totalRestaurants: number;
+        yourRank: number | null;
+        yourOrders: { d7: number; d30: number; overall: number };
+        period: string;
+        ranking: Array<{ restaurant_id: string; name: string; badge_url: string | null; orders: number; rank: number; isYou: boolean }>;
+      }>;
+    }>(`/api/restaurant-portal/rankings?period=${encodeURIComponent(period)}`, token),
+
+  // ─── Delivery Slots (slot-based delivery system) ─────────────────────────
+  getSlots: (token: string, days = 7) =>
+    get<{ success: boolean; collegeId: string; slots: RestaurantSlot[] }>(
+      `/api/restaurant-portal/slots?days=${days}`,
+      token
+    ),
+
+  setSlotAvailability: (instanceId: string, isAvailable: boolean, token: string) =>
+    // Backend uses PATCH, not PUT, for the slot availability toggle.
+    request<{ success: boolean; availability: { slotInstanceId: string; isAvailable: boolean } }>(
+      `/api/restaurant-portal/slots/${instanceId}/availability`,
+      { method: 'PATCH', body: JSON.stringify({ is_available: isAvailable }) },
+      token
+    ),
+
+  getSlotOrders: (instanceId: string, filter: 'all' | 'new' | 'active' | 'completed', token: string) =>
+    get<{ success: boolean; orders: RestaurantSlotOrder[]; summary: { total: number; new: number; active: number; completed: number } }>(
+      `/api/restaurant-portal/slots/${instanceId}/orders?filter=${filter}`,
+      token
+    ),
+
+  getSlotPartners: (instanceId: string, token: string) =>
+    get<{ success: boolean; partners: Array<{ name: string; gender: string; isOnline: boolean; registered: boolean }> }>(
+      `/api/restaurant-portal/slots/${instanceId}/partners`,
+      token
+    ),
+
+  // ─── Delivery OTP (restaurant-initiated confirmation) ─────────────────────
+  /**
+   * Verify the customer's 4-digit OTP. The owner does NOT select an order —
+   * the backend identifies the correct active order itself, scoped to this
+   * restaurant, and applies a delivery-type-specific transition:
+   *   Normal Delivery → delivered
+   *   Room/Block      → out_for_delivery (the partner still completes it)
+   * Returns the resulting order (id, status, delivery_type, timestamps) so
+   * the UI can show the correct confirmation message.
+   */
+  verifyDeliveryOtp: (otp: string, token: string) =>
+    post<{
+      success: boolean;
+      message: string;
+      order: {
+        id: string;
+        order_number?: string | null;
+        status: string;
+        delivery_type: string;
+        delivered_at?: string | null;
+        out_for_delivery_at?: string | null;
+      };
+    }>('/api/restaurant-portal/otp/verify', { otp }, token),
+
+  // ─── Menu image upload (Cloudflare R2, gallery picker) ────────────────────
+  /**
+   * Request a presigned upload URL for a menu item photo. The image itself is
+   * PUT directly from the device to R2 using the returned `uploadUrl` — it
+   * never passes through this backend, and no storage credentials are ever
+   * sent to the app.
+   */
+  getMenuImageUploadUrl: (contentType: string, token: string) =>
+    post<{ success: boolean; uploadUrl: string; fileKey: string; publicUrl: string }>(
+      '/api/upload/generate-url',
+      { folder: 'menus', contentType },
+      token
+    ),
+
+  /**
+   * Request a presigned upload URL for the restaurant LOGO (folder 'logos').
+   * Same direct-to-R2 flow as the menu image — the image never passes through
+   * the backend and no storage credentials are ever sent to the app.
+   */
+  getRestaurantLogoUploadUrl: (contentType: string, token: string) =>
+    post<{ success: boolean; uploadUrl: string; fileKey: string; publicUrl: string }>(
+      '/api/upload/generate-url',
+      { folder: 'logos', contentType },
+      token
+    ),
+
+  /** Best-effort cleanup of a previously-uploaded menu image (e.g. on replace/remove). */
+  deleteMenuImage: (fileKey: string, token: string) =>
+    del<{ success: boolean; message?: string }>('/api/upload/delete-object', { fileKey }, token),
+
+  /** Best-effort cleanup of a previously-uploaded logo image (shares the delete route). */
+  deleteUploadedImage: (fileKey: string, token: string) =>
+    del<{ success: boolean; message?: string }>('/api/upload/delete-object', { fileKey }, token),
+
+  /**
+   * Persist the restaurant logo URL (restaurants.badge_url) after a successful
+   * R2 upload. Ownership is enforced server-side (the restaurant is derived
+   * from the token). Pass null to clear the logo. Returns the updated profile.
+   */
+  updateLogo: (logoUrl: string | null, token: string) =>
+    put<{ success: boolean; profile: Partial<Restaurant> }>(
+      '/api/restaurant-portal/profile/logo',
+      { logoUrl },
+      token
+    ),
+
+  /**
+   * Fetch the 4-digit delivery OTP for a Room/Block order owned by this
+   * restaurant, so the owner can display it and share it with the assigned
+   * delivery partner. Generated idempotently (stable across reopens) and only
+   * returned while the order is active.
+   */
+  getOrderDeliveryOtp: (orderId: string, token: string) =>
+    get<{ success: boolean; delivery_otp: string | null; active: boolean; delivery_type?: string }>(
+      `/api/restaurant-portal/orders/${orderId}/delivery-otp`,
+      token
+    ),
+
+  /**
+   * Permanently delete a menu item owned by the authenticated restaurant.
+   * Historical orders are unaffected — they store item details as snapshots.
+   */
+  deleteMenuItem: (itemId: string, token: string) =>
+    del<{ success: boolean; message: string }>(
+      `/api/restaurant-portal/menu/${itemId}`,
+      undefined,
+      token
+    ),
 };
+
+/** A delivery slot as surfaced to the restaurant app. */
+export interface RestaurantSlot {
+  id: string;
+  date: string;
+  startTs: string;
+  endTs: string;
+  label: string;
+  registeredPartners: number;
+  onlinePartners: number;
+  restaurantAvailable: boolean;
+  orders: number;
+  ordersNew: number;
+  ordersActive: number;
+  ordersCompleted: number;
+  maxOrders: number | null;
+  capacityRemaining: number | null;
+}
+
+/** An order within a slot, for the restaurant slot-wise order view. */
+export interface RestaurantSlotOrder {
+  id: string;
+  order_number?: string | null;
+  customer_name?: string | null;
+  items?: unknown;
+  total_amount?: number;
+  status: string;
+  delivery_type?: string | null;
+  delivery_block?: string | null;
+  hostel_name?: string | null;
+  room_number?: string | null;
+  slot_label?: string | null;
+  assigned_partner_id?: string | null;
+  partner_name?: string | null;
+  deliveryTypeLabel: string;
+  bucket: 'new' | 'active' | 'completed' | 'cancelled';
+  created_at?: string;
+}
 
 // ─── Partner APIs ─────────────────────────────────────────────────────────────
 
@@ -244,6 +558,25 @@ export const partnerApi = {
   getMyOrders: (token: string, statusFilter?: 'active' | 'completed' | 'all') =>
     get<{ success: boolean; orders: Order[] }>(
       `/api/partner/my-orders${statusFilter ? `?status=${statusFilter}` : ''}`,
+      token
+    ),
+
+  /**
+   * Backend-powered order search, scoped to the authenticated partner.
+   * The server reuses the SAME eligibility/ownership filters as the matching
+   * list, so a partner can never find an order they aren't allowed to see.
+   * Used for large result sets (e.g. Completed history); the small Available
+   * and Active lists are searched client-side from already-loaded data.
+   */
+  searchOrders: (
+    q: string,
+    scope: 'available' | 'active' | 'completed',
+    token: string,
+    limit?: number
+  ) =>
+    get<{ success: boolean; orders: Order[]; reason?: string }>(
+      `/api/partner/orders/search?scope=${scope}&q=${encodeURIComponent(q)}` +
+        (limit ? `&limit=${limit}` : ''),
       token
     ),
 
@@ -275,6 +608,20 @@ export const partnerApi = {
       token
     ),
 
+  /**
+   * Verify the customer's 4-digit Delivery OTP for a Room/Block order and mark
+   * it delivered. Independent of QR scanning — the correct OTP alone confirms
+   * delivery from any active state. The backend verifies partner assignment,
+   * eligibility, active status, the code, and performs the delivered transition
+   * atomically (exactly-once).
+   */
+  verifyDeliveryOtp: (orderId: string, otp: string, token: string) =>
+    post<{ success: boolean; message: string; order: Partial<Order> }>(
+      `/api/partner/orders/${orderId}/verify-delivery-otp`,
+      { otp },
+      token
+    ),
+
   getSettlement: (token: string) =>
     get<{ success: boolean; settlements: SettlementDay[] }>(
       '/api/partner/settlement',
@@ -287,7 +634,50 @@ export const partnerApi = {
       updates,
       token
     ),
+
+  // ─── Slot registration (slot-based delivery system) ──────────────────────
+  getSlots: (token: string, days = 7) =>
+    get<{ success: boolean; collegeId: string; slots: PartnerSlot[] }>(
+      `/api/partner/slots?days=${days}`,
+      token
+    ),
+
+  getMySlots: (token: string) =>
+    get<{ success: boolean; slots: PartnerSlot[] }>('/api/partner/slots/mine', token),
+
+  registerSlots: (slotInstanceIds: string[], token: string) =>
+    post<{ success: boolean; registered: string[]; results: Array<{ id: string; ok: boolean; reason?: string }>; message: string }>(
+      '/api/partner/slots/register',
+      { slotInstanceIds },
+      token
+    ),
+
+  cancelSlots: (slotInstanceIds: string[], token: string) =>
+    post<{ success: boolean; cancelled: string[] }>(
+      '/api/partner/slots/cancel',
+      { slotInstanceIds },
+      token
+    ),
 };
+
+/** A delivery slot as surfaced to the partner app. */
+export interface PartnerSlot {
+  id: string;
+  date: string;
+  startTs: string;
+  endTs: string;
+  label: string;
+  college?: string;
+  registeredMembers: number;
+  currentlyOnline: number;
+  maxOrders: number | null;
+  /** Orders already confirmed against this slot (order capacity used). */
+  confirmedOrders?: number;
+  /** Remaining order capacity; null when the slot has unlimited capacity. */
+  capacityRemaining?: number | null;
+  isRegistered: boolean;
+  registrationOpen: boolean;
+}
 
 // ─── Mobile-specific APIs (new endpoints we add to the backend) ───────────────
 
@@ -422,14 +812,20 @@ export const customerApi = {
    * profile. Used on first login to create the record.
    */
   upsertProfile: (
-    payload: { id: string; name: string; email: string; phone?: string; college?: string },
+    payload: {
+      id: string; name: string; email: string;
+      phone?: string; college?: string; college_id?: string; gender?: string;
+    },
     token: string
   ) => post<CustomerProfileResponse>('/api/customers/upsert', payload, token),
 
-  /** Update editable profile fields (name / phone / college). */
+  /** Update editable profile fields. */
   updateProfile: (
     customerId: string,
-    updates: { name?: string; phone?: string; college?: string },
+    updates: {
+      name?: string; phone?: string;
+      college?: string; college_id?: string; gender?: string;
+    },
     token: string
   ) => put<CustomerProfileResponse>(`/api/customers/update/${customerId}`, updates, token),
 };
@@ -522,5 +918,12 @@ export const customerAuthApi = {
     } catch {
       // best-effort — local session is cleared by the caller regardless
     }
+  },
+
+  /** Send a password-reset email via Supabase. */
+  resetPassword: async (email: string) => {
+    const { error } = await customerSupabaseClient.auth.resetPasswordForEmail(email.trim());
+    if (error) throw new Error(error.message);
+    return true;
   },
 };

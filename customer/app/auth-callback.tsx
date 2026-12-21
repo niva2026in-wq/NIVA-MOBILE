@@ -1,159 +1,81 @@
 /**
  * OAuth Deep-Link Callback
  *
- * This screen handles the return from Google OAuth. When the user taps
- * "Continue with Google" in the NIVA app:
+ * Handles the return from Google OAuth. When the user taps "Continue with
+ * Google" in the NIVA app:
  *   1. expo-web-browser opens the Supabase OAuth URL in a Chrome Custom Tab.
- *   2. After authentication, Google redirects to: niva://auth-callback#access_token=...
- *   3. Android intent filter intercepts the deep link and opens this screen.
- *   4. We read the tokens from the URL, build a CustomerSession, persist it,
- *      and redirect to the intended destination.
+ *   2. After authentication, Google/Supabase redirect to:
+ *        niva://auth-callback#access_token=...   (implicit flow)
+ *      or niva://auth-callback?code=...          (PKCE flow)
+ *   3. On an already-running app the OS delivers this as a LIVE deep-link event
+ *      (Linking 'url'); on a cold start it is the initial URL. We read it from
+ *      BOTH sources — never from getInitialURL() alone, which is null while the
+ *      app is already running and was the cause of the false
+ *      "No callback URL received" error.
+ *   4. completeOAuthCallback() parses the tokens, builds + persists the session
+ *      (deduped so the in-app-browser path can't process the same callback
+ *      twice), and we route to the intended destination.
  *
- * IMPORTANT – Supabase Dashboard Setup Required:
- *   Authentication → URL Configuration → Redirect URLs
+ * Supabase Dashboard setup (Authentication → URL Configuration → Redirect URLs):
  *   Add: niva://auth-callback
- *   Without this, Supabase ignores the redirectTo parameter and falls back
- *   to the first registered URL (the website), which is the original bug.
- *
- * This screen MUST exist in the router for the deep link to be handled.
- * Without it, Expo Router has no match for the path and the callback is lost.
+ *   Without it, Supabase ignores redirectTo and falls back to the Site URL
+ *   (the website), which is a separate, previously-known failure mode.
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, ActivityIndicator, StyleSheet } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router } from 'expo-router';
 import * as Linking from 'expo-linking';
-import { customerAuthApi, saveCustomerSession, customerApi } from '@niva/shared';
-import type { Customer, CustomerSession } from '@niva/shared';
 import { useCustomerStore } from '../src/services/customerStore';
+import { completeOAuthCallback, routeAfterAuth } from '../src/services/customerAuth';
 import { theme } from '../src/theme';
 
-interface SupabaseAuthResult {
-  session: { access_token: string; refresh_token: string } | null;
-  user: { id: string; email?: string | null; user_metadata?: Record<string, any> | null } | null;
-}
-
-function parseAuthCallback(url: string): {
-  accessToken?: string;
-  refreshToken?: string;
-  code?: string;
-  error?: string;
-  errorDescription?: string;
-} {
-  const params: Record<string, string> = {};
-  const hashIndex = url.indexOf('#');
-  const queryIndex = url.indexOf('?');
-
-  const collect = (segment: string) => {
-    for (const pair of segment.split('&')) {
-      if (!pair) continue;
-      const eq = pair.indexOf('=');
-      const key = eq === -1 ? pair : pair.slice(0, eq);
-      const val = eq === -1 ? '' : pair.slice(eq + 1);
-      try {
-        params[decodeURIComponent(key)] = decodeURIComponent(val.replace(/\+/g, ' '));
-      } catch {
-        params[key] = val;
-      }
-    }
-  };
-
-  if (hashIndex !== -1) collect(url.slice(hashIndex + 1));
-  if (queryIndex !== -1) {
-    const end = hashIndex === -1 ? url.length : hashIndex;
-    collect(url.slice(queryIndex + 1, end));
-  }
-
-  return {
-    accessToken: params['access_token'] || undefined,
-    refreshToken: params['refresh_token'] || undefined,
-    code: params['code'] || undefined,
-    error: params['error'] || undefined,
-    errorDescription: params['error_description'] || undefined,
-  };
-}
+// A real OAuth callback URL carries tokens, a code, or an error — use this to
+// ignore unrelated deep links that may hit this screen.
+const isAuthCallbackUrl = (url: string) =>
+  /access_token=|[?&#]code=|[?&#]error=/.test(url);
 
 export default function AuthCallbackScreen() {
   const { setSession, setAuthState } = useCustomerStore();
   const [status, setStatus] = useState<'processing' | 'error'>('processing');
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const handled = useRef(false);
 
   useEffect(() => {
-    // expo-router provides the current URL via Linking
-    const processCallback = async () => {
+    let timeout: ReturnType<typeof setTimeout>;
+
+    const process = async (url: string | null) => {
+      if (handled.current || !url || !isAuthCallbackUrl(url)) return;
+      handled.current = true;
+      clearTimeout(timeout);
       try {
-        const url = await Linking.getInitialURL();
-        if (!url) {
-          throw new Error('No callback URL received. Please try signing in again.');
-        }
-
-        const { accessToken, refreshToken, code, error, errorDescription } = parseAuthCallback(url);
-
-        if (error) {
-          throw new Error(errorDescription || error || 'Authentication was cancelled.');
-        }
-
-        let authData: SupabaseAuthResult;
-
-        if (accessToken && refreshToken) {
-          // Implicit flow — tokens arrive in the URL fragment
-          authData = (await customerAuthApi.setSession(accessToken, refreshToken)) as SupabaseAuthResult;
-        } else if (code) {
-          // PKCE flow — exchange code for session
-          authData = (await customerAuthApi.exchangeCodeForSession(code)) as SupabaseAuthResult;
-        } else {
-          throw new Error('No authentication tokens in callback URL.');
-        }
-
-        const token = authData.session?.access_token;
-        const user = authData.user;
-
-        if (!token || !user?.id) {
-          throw new Error('Authentication did not return a valid session.');
-        }
-
-        // Fetch or create customer profile (same logic as customerAuth.ts buildSession)
-        let customer: Customer | null = null;
-        try {
-          const res = await customerApi.getProfile(user.id, token);
-          customer = res.data;
-        } catch { /* will create below */ }
-
-        if (!customer) {
-          const email = user.email ?? '';
-          const name = user.user_metadata?.full_name || (email ? email.split('@')[0] : 'User');
-          try {
-            const created = await customerApi.upsertProfile({ id: user.id, name, email }, token);
-            customer = created.data ?? { id: user.id, name, email };
-          } catch {
-            customer = { id: user.id, name: user.user_metadata?.full_name || 'User', email: user.email ?? '' };
-          }
-        }
-
-        const refreshTok = authData.session?.refresh_token;
-        const session: CustomerSession = {
-          token,
-          refreshToken: refreshTok ?? undefined,
-          customer,
-          role: 'customer',
-        };
-
-        await saveCustomerSession(session);
+        const session = await completeOAuthCallback(url);
         setSession(session);
         setAuthState('authenticated');
-
-        // Navigate to the intended destination (tabs home by default)
-        router.replace('/(tabs)');
+        routeAfterAuth(session.customer);
       } catch (e: any) {
         console.error('[AuthCallback] Error:', e?.message ?? e);
         setErrorMessage(e?.message ?? 'Authentication failed. Please try again.');
         setStatus('error');
-        // Redirect to login after a short delay
         setTimeout(() => router.replace('/(auth)/login'), 2500);
       }
     };
 
-    processCallback();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Warm app (the usual OAuth case): the redirect arrives as a live event.
+    const sub = Linking.addEventListener('url', ({ url }) => { process(url); });
+    // Cold start: the redirect is the launch URL.
+    Linking.getInitialURL().then(process).catch(() => {});
+
+    // Fail clearly if no callback URL ever arrives — never hang on the spinner.
+    timeout = setTimeout(() => {
+      if (!handled.current) {
+        setErrorMessage('No callback URL received. Please try signing in again.');
+        setStatus('error');
+        setTimeout(() => router.replace('/(auth)/login'), 2500);
+      }
+    }, 8000);
+
+    return () => { sub.remove(); clearTimeout(timeout); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (

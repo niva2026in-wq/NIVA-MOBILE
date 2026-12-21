@@ -9,7 +9,7 @@
  * adds `Authorization: Bearer <token>` for us.
  */
 import { createClient } from '@supabase/supabase-js';
-import { SUPABASE_URL, SUPABASE_ANON_KEY, API_BASE_URL } from '@niva/shared';
+import { SUPABASE_URL, SUPABASE_ANON_KEY, apiRequest } from '@niva/shared';
 
 // ─── Public Supabase client (read-only data, no auth persistence) ─────────────
 export const publicSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
@@ -17,26 +17,24 @@ export const publicSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
 });
 
 // ─── Generic fetch helper ─────────────────────────────────────────────────────
+//
+// Delegates to the shared `apiRequest` so EVERY authenticated customer call
+// (wallet, streak, orders, addresses, checkout …) gets the same transport
+// guarantees the rest of the app relies on:
+//   • 401 → transparent Supabase token refresh → retry once (setAuthRefresher,
+//     registered in app/_layout.tsx). This is what fixes the Wallet page
+//     failing with "Couldn't load your wallet" once the ~1h access token
+//     expired — previously this helper used a bare fetch and surfaced the 401
+//     as a hard failure instead of refreshing.
+//   • 429 → exponential backoff retry.
+// Errors are thrown as `Error` with `.status` / `.data`, matching the previous
+// contract so existing callers (e.g. `err.status === 401`) keep working.
 async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
   token?: string,
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string> ?? {}),
-  };
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-
-  const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg = (data as any)?.message || (data as any)?.error || `Request failed (${res.status})`;
-    const err: any = new Error(msg);
-    err.status = res.status;
-    throw err;
-  }
-  return data as T;
+  return apiRequest<T>(path, options, token);
 }
 
 const apiGet  = <T>(path: string, token?: string) => apiFetch<T>(path, { method: 'GET' }, token);
@@ -119,6 +117,21 @@ const _bundleCacheTs = new Map<string, number>();
 const BUNDLE_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
 const bundleKey = (restaurantId: string, collegeId: string | null) =>
   `${restaurantId}|${collegeId ?? ''}`;
+
+// Session cache of the full per-college category list, so the search screen can
+// filter category suggestions instantly on every keystroke without re-hitting
+// the network (categories change rarely). Keyed by college id. Cleared on a
+// college switch via menuApi.clearCache().
+const _categoryCache = new Map<string, HomeCategoryLite[]>();
+export type HomeCategoryLite = { name: string; count: number; image_url?: string | null; normalized_name?: string };
+
+// Short-TTL, in-memory cache of search responses, keyed by college+type+query,
+// so a repeated query (delete-then-retype, filter-pill toggle, re-open) returns
+// instantly instead of re-hitting the network. Display-only — a genuinely new
+// query always revalidates against the backend, which stays the source of truth
+// for college allocation, open/closed status, availability and pricing.
+const _searchCache = new Map<string, { ts: number; data: { restaurants: Restaurant[]; items: SearchItem[] } }>();
+const SEARCH_CACHE_TTL = 30 * 1000; // 30s
 
 export const menuApi = {
   /**
@@ -229,6 +242,18 @@ export const menuApi = {
     return bundle;
   },
 
+  /**
+   * Drop every cached menu bundle. Called when the customer switches college so
+   * no college-scoped prices/availability/bestsellers from the OLD campus can
+   * linger (bundles are keyed by college, so this is belt-and-braces hygiene).
+   */
+  clearCache: () => {
+    _bundleCache.clear();
+    _bundleCacheTs.clear();
+    _categoryCache.clear();
+    _searchCache.clear();
+  },
+
   /** Search menu items by name OR category. */
   searchItems: async (query: string, restaurantId?: string) => {
     const safe = query.replace(/[%,]/g, ' ').trim();
@@ -335,18 +360,74 @@ export const menuApi = {
     query: string,
     collegeId?: string | null,
     type: 'all' | 'restaurants' | 'items' = 'all',
+    signal?: AbortSignal,
   ): Promise<{ restaurants: Restaurant[]; items: SearchItem[] }> => {
+    const q = query.trim();
+    const key = `${collegeId ?? ''}|${type}|${q.toLowerCase()}`;
+
+    // Serve a recent identical query from cache — instant, and no duplicate request.
+    const hit = _searchCache.get(key);
+    if (hit && Date.now() - hit.ts < SEARCH_CACHE_TTL) return hit.data;
+
     const qs = new URLSearchParams({ q: query, type });
     if (collegeId) qs.set('collegeId', collegeId);
-    const res = await apiGet<{
+    // NOTE: the backend route is `/restaurants/search` (see routes/restaurantPortal.js
+    // mounted at /api/restaurant-portal). The previous `/api/restaurant-portal/search`
+    // path 404'd on every keystroke, which is why search returned no results.
+    // `signal` lets the search screen cancel a superseded keystroke's request.
+    const res = await apiRequest<{
       success: boolean;
       restaurants: Restaurant[];
       items: SearchItem[];
-    }>(`/api/restaurant-portal/search?${qs.toString()}`);
-    return {
+    }>(`/api/restaurant-portal/restaurants/search?${qs.toString()}`, { method: 'GET', signal });
+    const data = {
       restaurants: res.restaurants ?? [],
       items: res.items ?? [],
     };
+    _searchCache.set(key, { ts: Date.now(), data });
+    if (_searchCache.size > 60) {
+      const oldest = _searchCache.keys().next().value;
+      if (oldest) _searchCache.delete(oldest);
+    }
+    return data;
+  },
+
+  /**
+   * Live category suggestions for the search screen. Reuses the existing,
+   * college-aware getCategories() (admin images + ordering) and filters the
+   * cached list client-side so typing stays instant. Prefix matches rank first,
+   * then by item count. Duplicates (by normalised name) are removed.
+   */
+  searchCategories: async (
+    query: string,
+    collegeId?: string | null,
+    limit = 8,
+  ): Promise<HomeCategoryLite[]> => {
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return [];
+    const key = collegeId ?? '';
+    let all = _categoryCache.get(key);
+    if (!all) {
+      all = await menuApi.getCategories(200, collegeId).catch(() => [] as HomeCategoryLite[]);
+      _categoryCache.set(key, all);
+    }
+    const seen = new Set<string>();
+    const matches: HomeCategoryLite[] = [];
+    for (const c of all) {
+      const norm = (c.normalized_name || c.name || '').toLowerCase();
+      if (!norm || seen.has(norm)) continue;
+      if (norm.includes(q) || (c.name || '').toLowerCase().includes(q)) {
+        seen.add(norm);
+        matches.push(c);
+      }
+    }
+    matches.sort((a, b) => {
+      const ap = a.name.toLowerCase().startsWith(q) ? 0 : 1;
+      const bp = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+      if (ap !== bp) return ap - bp;
+      return (b.count || 0) - (a.count || 0);
+    });
+    return matches.slice(0, limit);
   },
 
   /**
@@ -440,8 +521,13 @@ export const menuApi = {
 
 // ─── Hero Banners ─────────────────────────────────────────────────────────────
 export const bannersApi = {
-  getBanners: (platform: 'foods' | 'deliveries') =>
-    apiGet<{ success: boolean; banners: HeroBanner[] }>(`/api/hero-banners?platform=${platform}`),
+  // Pass the customer's collegeId so college-specific banners are honoured. The
+  // backend returns global banners (college_id NULL) + this college's banners;
+  // a college-specific banner never leaks to another college.
+  getBanners: (platform: 'foods' | 'deliveries', collegeId?: string | null) =>
+    apiGet<{ success: boolean; banners: HeroBanner[] }>(
+      `/api/hero-banners?platform=${platform}${collegeId ? `&collegeId=${encodeURIComponent(collegeId)}` : ''}`
+    ),
 };
 
 // ─── Customer Orders ──────────────────────────────────────────────────────────
@@ -546,16 +632,44 @@ export const partnerAvailabilityApi = {
    * @param deliveryType  'block' | 'room'
    * @param hostelType    'boys' | 'girls'  — required when deliveryType='room'
    * @returns { available: boolean, message?: string }
+   *
+   * Strategy: attempt the unified /partner-availability endpoint first (added
+   * in backend PR X). If it 404s (not yet deployed), fall back to:
+   *   room  → /instant-availability (the production endpoint that already exists)
+   *   block → optimistically return available=true (the backend enforces this at
+   *            order creation anyway; a false negative just blocks the UI without
+   *            any server-side benefit).
    */
-  check: (
+  check: async (
     deliveryType: 'block' | 'room',
     hostelType?: 'boys' | 'girls',
   ): Promise<{ success: boolean; available: boolean; message?: string }> => {
-    const params = new URLSearchParams({ deliveryType });
-    if (deliveryType === 'room' && hostelType) params.set('hostelType', hostelType);
-    return apiGet<{ success: boolean; available: boolean; message?: string }>(
-      `/api/delivery/partner-availability?${params.toString()}`,
-    );
+    // ── Primary: unified endpoint (present after backend deploy) ─────────
+    try {
+      const params = new URLSearchParams({ deliveryType });
+      if (deliveryType === 'room' && hostelType) params.set('hostelType', hostelType);
+      return await apiGet<{ success: boolean; available: boolean; message?: string }>(
+        `/api/delivery/partner-availability?${params.toString()}`,
+      );
+    } catch { /* 404 or network error — try fallbacks below */ }
+
+    // ── Room delivery fallback: use the existing production endpoint ───────
+    if (deliveryType === 'room' && hostelType) {
+      try {
+        return await apiGet<{ success: boolean; available: boolean; message?: string }>(
+          `/api/delivery/instant-availability?hostelType=${encodeURIComponent(hostelType)}`,
+        );
+      } catch { /* fall through */ }
+    }
+
+    // ── Block delivery fallback: treat as available (backend double-checks) ─
+    // The backend independently prevents order placement if no partner is free,
+    // so returning true here is safe — it just skips the pre-flight grey-out.
+    if (deliveryType === 'block') {
+      return { success: true, available: true };
+    }
+
+    return { success: true, available: false, message: 'Could not check partner availability.' };
   },
 };
 
@@ -846,12 +960,33 @@ export interface SavedAddress {
   created_at?: string;
 }
 
+/**
+ * Wallet summary — mirrors the backend `getWalletSummary` response EXACTLY
+ * (lib/walletService.js). All money is server-computed; the app only renders
+ * what the backend returns. Fields are camelCase to match the JSON payload.
+ *
+ * ₹10 unlock: `unlockThreshold` (rupees) / `unlockThresholdPaise` (1000).
+ * Unlock is sticky and backend-authoritative via `unlocked`; the app never
+ * decides eligibility. `remainingToUnlock` is already clamped ≥ 0 server-side.
+ */
 export interface WalletSummary {
+  exists?: boolean;
   balance: number;
   spendable: number;
-  total_earned: number;
-  total_spent: number;
+  totalEarned: number;
+  totalSpent: number;
   unlocked: boolean;
+  unlockThreshold: number;        // rupees (10)
+  remainingToUnlock: number;      // rupees, never negative
+  // Paise-precision fields for exact progress math (optional on older backends)
+  balancePaise?: number;
+  spendablePaise?: number;
+  totalEarnedPaise?: number;
+  totalSpentPaise?: number;
+  unlockThresholdPaise?: number;  // 1000
+  remainingToUnlockPaise?: number;
+  progressPaise?: number;         // min(totalEarned, threshold)
+  unlockedAt?: string | null;
 }
 
 export interface WalletReward {
@@ -1080,6 +1215,9 @@ export interface CollegePricingConfig {
   // Per-college Room Delivery enabled flag (migration 040).
   // When false, customers cannot place room-delivery orders for this college.
   room_delivery_enabled:      boolean;
+  // Prepaid percentage charge (waived by backend promotion; exposed here so the
+  // cart can show the correct total savings figure, e.g. 9% × subtotal for Amrita).
+  prepaid_percent:            number;
   // Platform fee (prepaid only)
   platform_fee:               number;
   platform_fee_enabled:       boolean;
@@ -1108,6 +1246,7 @@ export const DEFAULT_PRICING_CONFIG: CollegePricingConfig = {
   room_delivery_fee_standard: 19,
   room_delivery_fee_premium:  29,
   room_delivery_enabled:      true,
+  prepaid_percent:            0.03, // matches pricing.js PREPAID_PERCENT default
   platform_fee:               9,
   platform_fee_enabled:       true,
   cod_advance_enabled:        true,
@@ -1132,9 +1271,20 @@ export const pricingApi = {
    * advance, reference amounts for FREE display).
    * Falls back to DEFAULT_PRICING_CONFIG on any error so checkout never blocks.
    */
-  getCollegeConfig: async (collegeId?: string | null): Promise<CollegePricingConfig> => {
+  getCollegeConfig: async (
+    collegeId?: string | null,
+    restaurantId?: string | null,
+  ): Promise<CollegePricingConfig> => {
     try {
-      const path = `/api/pricing/public-config${collegeId ? `?collegeId=${encodeURIComponent(collegeId)}` : ''}`;
+      // Pass restaurantId as a fallback so the backend resolves the SAME college
+      // that create-order / foods-cod-initiate will price from when the
+      // customer's college is unknown. This keeps the displayed fee breakdown
+      // identical to the amount Razorpay actually charges.
+      const params = new URLSearchParams();
+      if (collegeId) params.set('collegeId', collegeId);
+      else if (restaurantId) params.set('restaurantId', restaurantId);
+      const qs = params.toString();
+      const path = `/api/pricing/public-config${qs ? `?${qs}` : ''}`;
       const res = await apiGet<{ success: boolean; config: CollegePricingConfig }>(path);
       if (res.success && res.config) return { ...DEFAULT_PRICING_CONFIG, ...res.config };
     } catch { /* fall through */ }

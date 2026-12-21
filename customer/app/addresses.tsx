@@ -3,14 +3,14 @@
  * Mirrors SavedAddressesSection.js from the website.
  * List, add, edit, delete, set default delivery addresses.
  */
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
   TextInput, Alert, ActivityIndicator, Modal,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { theme } from '../src/theme';
 import { useCustomerStore } from '../src/services/customerStore';
 import { addressApi } from '../src/services/nivaApi';
@@ -48,6 +48,12 @@ export default function AddressesScreen() {
   const [form, setForm] = useState<AddressFormData>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
 
+  // When opened from the address picker: `add=1` auto-opens the form and
+  // `locality` (a reverse-geocoded area) is shown as context for the customer.
+  const params = useLocalSearchParams<{ add?: string; locality?: string }>();
+  const autoAddRan = useRef(false);
+  const detectedLocality = typeof params.locality === 'string' ? params.locality : '';
+
   const loadAddresses = useCallback(async () => {
     if (!session || !customer) return;
     setLoading(true);
@@ -83,6 +89,15 @@ export default function AddressesScreen() {
     setEditingId(addr.id);
     setShowForm(true);
   };
+
+  // Auto-open the add form when routed here from the address picker.
+  useEffect(() => {
+    if (params.add === '1' && !autoAddRan.current && session && customer) {
+      autoAddRan.current = true;
+      openAdd();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.add, session, customer]);
 
   const handleSave = async () => {
     if (!form.hostelName) { Alert.alert('Error', 'Please select a hostel.'); return; }
@@ -215,6 +230,12 @@ export default function AddressesScreen() {
             </TouchableOpacity>
           </View>
           <ScrollView contentContainerStyle={s.modalScroll} keyboardShouldPersistTaps="handled">
+            {!editingId && detectedLocality ? (
+              <View style={s.localityHint}>
+                <Ionicons name="navigate" size={15} color={theme.colors.primary} />
+                <Text style={s.localityHintText} numberOfLines={2}>Near {detectedLocality} · pick your hostel & room below</Text>
+              </View>
+            ) : null}
             <FieldLabel>Label</FieldLabel>
             <TextInput style={s.input} value={form.label} onChangeText={(t) => setForm((f) => ({ ...f, label: t }))} placeholder="Home, Room, etc." placeholderTextColor={theme.colors.textMuted} />
 
@@ -222,7 +243,12 @@ export default function AddressesScreen() {
             <View style={s.toggleRow}>
               {(['boys', 'girls'] as const).map((g) => (
                 <TouchableOpacity key={g} style={[s.toggleBtn, form.hostelType === g && s.toggleBtnActive]} onPress={() => setForm((f) => ({ ...f, hostelType: g, hostelName: '' }))}>
-                  <Text style={[s.toggleText, form.hostelType === g && s.toggleTextActive]}>{g === 'boys' ? '👦 Boys' : '👧 Girls'}</Text>
+                  <Ionicons
+                    name={g === 'boys' ? 'male' : 'female'}
+                    size={15}
+                    color={form.hostelType === g ? '#fff' : theme.colors.textSecondary}
+                  />
+                  <Text style={[s.toggleText, form.hostelType === g && s.toggleTextActive]}>{g === 'boys' ? 'Boys' : 'Girls'}</Text>
                 </TouchableOpacity>
               ))}
             </View>
@@ -299,7 +325,13 @@ const s = StyleSheet.create({
   fieldLabel: { fontFamily: theme.fonts.semibold, fontSize: theme.fontSize.sm, color: theme.colors.textSecondary, marginBottom: 8, marginTop: 14 },
   input: { borderWidth: 1, borderColor: theme.colors.border, borderRadius: theme.radii.sm, paddingHorizontal: 12, height: 46, fontFamily: theme.fonts.regular, fontSize: theme.fontSize.md, color: theme.colors.textPrimary, backgroundColor: theme.colors.surface },
   toggleRow: { flexDirection: 'row', gap: 8 },
-  toggleBtn: { flex: 1, paddingVertical: 10, alignItems: 'center', borderRadius: theme.radii.sm, borderWidth: 1, borderColor: theme.colors.border },
+  toggleBtn: { flex: 1, flexDirection: 'row', gap: 6, paddingVertical: 10, alignItems: 'center', justifyContent: 'center', borderRadius: theme.radii.sm, borderWidth: 1, borderColor: theme.colors.border },
+  localityHint: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    backgroundColor: theme.colors.primarySoft, borderRadius: theme.radii.md,
+    paddingHorizontal: 12, paddingVertical: 10, marginBottom: 4,
+  },
+  localityHintText: { flex: 1, fontFamily: theme.fonts.medium, fontSize: theme.fontSize.sm, color: theme.colors.primaryDark },
   toggleBtnActive: { backgroundColor: theme.colors.primary, borderColor: theme.colors.primary },
   toggleText: { fontFamily: theme.fonts.medium, fontSize: theme.fontSize.sm, color: theme.colors.textSecondary },
   toggleTextActive: { color: '#fff' },

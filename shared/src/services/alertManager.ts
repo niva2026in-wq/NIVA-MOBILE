@@ -36,6 +36,26 @@ class AlertManager {
   private alerts = new Map<string, OrderAlert & { timerId?: ReturnType<typeof setTimeout> }>();
 
   /**
+   * Orders that have been ACKNOWLEDGED — accepted on this device, accepted on
+   * another device, or otherwise resolved (cancelled / no longer pending).
+   *
+   * Once an orderId is here, startAlert()/resumeAlertsForPlacedOrders() will
+   * NEVER ring it again, even if a subsequent fetch still reports the order as
+   * 'placed'. This is the fix for the "siren restarts after Accept" loop: a
+   * stale read (Supabase read-replica lag, or a poll that began before the
+   * accept committed) must not re-arm an alert the owner already dealt with.
+   *
+   * Idempotent by unique orderId; pruned in syncWithOrders() once an order ages
+   * out of the fetched list so the set never grows unbounded.
+   */
+  private acknowledged = new Set<string>();
+
+  /** Reasons that mark an order as permanently acknowledged (never re-ring). */
+  private static readonly ACK_REASONS = new Set([
+    'accepted', 'taken_by_other', 'cancelled', 'manual',
+  ]);
+
+  /**
    * Start a siren alert for a new order.
    * No-op if an active (unstopped) alert for this orderId already exists —
    * prevents duplicate sirens when realtime and FCM both deliver the same event.
@@ -45,6 +65,11 @@ class AlertManager {
    * (FCM quota exceeded, device offline > 60s, etc.).
    */
   startAlert(orderId: string, orderNumber: string, alertType: OrderAlert['alertType']) {
+    // Never re-ring an order the owner has already acknowledged/resolved, even
+    // if a stale fetch still reports it as 'placed'. This is the primary guard
+    // against the "siren comes back after Accept" loop.
+    if (this.acknowledged.has(orderId)) return;
+
     const existing = this.alerts.get(orderId);
     // Skip if already alerting and not stopped (idempotent)
     if (existing && !existing.stopped) return;
@@ -103,6 +128,14 @@ class AlertManager {
       this.alerts.set(orderId, alert);
     }
 
+    // Mark as acknowledged for reasons that mean the order is RESOLVED (not the
+    // 60s fallback 'timeout'/'expired', which must still allow a genuinely-
+    // pending order to nag again on the next poll). Acknowledged orders are
+    // never re-armed — this survives stale 'placed' reads after acceptance.
+    if (AlertManager.ACK_REASONS.has(reason)) {
+      this.acknowledged.add(orderId);
+    }
+
     // Always tell native to stop — don't gate on JS map state
     if (SirenModule) {
       try {
@@ -119,12 +152,19 @@ class AlertManager {
    * Stop all active alerts (e.g. on logout or app restart).
    */
   stopAllAlerts(reason = 'logout') {
-    for (const [, alert] of this.alerts.entries()) {
+    for (const [orderId, alert] of this.alerts.entries()) {
       if (alert.timerId) clearTimeout(alert.timerId);
       alert.stopped = true;
       alert.timerId = undefined;
+      // Any order we silence here is resolved for this device — remember it so
+      // a stale poll can't resurrect its siren.
+      if (reason !== 'logout') this.acknowledged.add(orderId);
     }
     this.alerts.clear();
+
+    // On logout the session ends — forget acknowledgments so the next owner who
+    // logs in on this device starts clean.
+    if (reason === 'logout') this.acknowledged.clear();
 
     // Belt-and-suspenders: tell native to stop everything
     if (SirenModule) {
@@ -187,6 +227,16 @@ class AlertManager {
             try { SirenModule.stopSiren(orderId); } catch { /* non-fatal */ }
           }
         }
+      }
+    }
+
+    // 2b. Prune acknowledged ids that have aged out of the fetched list so the
+    //     set never grows unbounded. Order ids are unique UUIDs, so a pruned id
+    //     can never legitimately return as a brand-new 'placed' order.
+    if (this.acknowledged.size > 0) {
+      const liveIds = new Set(orders.map(o => o.id));
+      for (const id of this.acknowledged) {
+        if (!liveIds.has(id)) this.acknowledged.delete(id);
       }
     }
 

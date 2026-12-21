@@ -12,7 +12,12 @@
  *   2. Load fonts.
  *   3. Restore + validate the persisted session (customerAuth.restoreSession).
  *   4. Resolve authState → 'authenticated' | 'unauthenticated', hide splash.
+ *   5. Set up Expo push notifications channel + register device token.
+ *   6. Register notification tap handler for deep-link navigation.
  */
+// Must be first: on web this centers the app in a phone-width column and
+// clamps Dimensions BEFORE any screen module reads it. No-op on native.
+import { installAppFrame } from '../src/web/appFrame';
 import { useEffect, useRef } from 'react';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -20,6 +25,7 @@ import { View, ActivityIndicator, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as SplashScreen from 'expo-splash-screen';
 import * as Font from 'expo-font';
+import { router } from 'expo-router';
 import {
   loadCustomerSession,
   saveCustomerSession,
@@ -29,8 +35,18 @@ import {
 import type { CustomerSession } from '@niva/shared';
 import { CustomerProvider, useCustomerStore } from '../src/services/customerStore';
 import { CartProvider } from '../src/services/cartStore';
+import { SelectedAddressProvider } from '../src/services/selectedAddressStore';
+import { ProfilePrefsProvider } from '../src/services/profilePrefs';
+import { NotificationsProvider } from '../src/services/notificationsStore';
 import { restoreSession } from '../src/services/customerAuth';
+import {
+  setupCustomerPush,
+  addNotificationResponseListener,
+  handleLastNotificationResponse,
+} from '../src/services/pushNotifications';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
+
+installAppFrame();
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
@@ -38,17 +54,26 @@ export default function RootLayout() {
   return (
     <SafeAreaProvider>
       <CustomerProvider>
-        <CartProvider>
-          <RootLayoutInner />
-        </CartProvider>
+        <ProfilePrefsProvider>
+          <SelectedAddressProvider>
+            <CartProvider>
+              <NotificationsProvider>
+                <RootLayoutInner />
+              </NotificationsProvider>
+            </CartProvider>
+          </SelectedAddressProvider>
+        </ProfilePrefsProvider>
       </CustomerProvider>
     </SafeAreaProvider>
   );
 }
 
 function RootLayoutInner() {
-  const { authState, setAuthState, setSession } = useCustomerStore();
+  const { authState, setAuthState, setSession, session } = useCustomerStore();
   const initStarted = useRef(false);
+  const notificationListener  = useRef<{ remove: () => void } | null>(null);
+  const responseListener      = useRef<{ remove: () => void } | null>(null);
+  const pushSetupForCustomer  = useRef<string | null>(null);
 
   useEffect(() => {
     if (initStarted.current) return;
@@ -79,16 +104,19 @@ function RootLayoutInner() {
     (async () => {
       try {
         await Font.loadAsync({
-          'Montserrat-Regular': require('../assets/fonts/Montserrat-Regular.ttf'),
-          'Montserrat-Medium': require('../assets/fonts/Montserrat-Medium.ttf'),
-          'Montserrat-SemiBold': require('../assets/fonts/Montserrat-SemiBold.ttf'),
-          'Montserrat-Bold': require('../assets/fonts/Montserrat-Bold.ttf'),
+          'Gilroy-Regular': require('../assets/fonts/Gilroy-Regular.ttf'),
+          'Gilroy-Medium': require('../assets/fonts/Gilroy-Medium.ttf'),
+          'Gilroy-SemiBold': require('../assets/fonts/Gilroy-SemiBold.ttf'),
+          'Gilroy-Bold': require('../assets/fonts/Gilroy-Bold.ttf'),
         }).catch(() => {});
 
         const session = await restoreSession();
         if (session) {
           setSession(session);
           setAuthState('authenticated');
+          // Push registration is handled by the dedicated effect below (keyed on
+          // the authenticated customer) so it covers BOTH cold-start restore and
+          // fresh login/register/Google — not just this init path.
         } else {
           setAuthState('unauthenticated');
         }
@@ -100,6 +128,41 @@ function RootLayoutInner() {
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── Push registration lifecycle ────────────────────────────────────────────
+  // Register this device's Expo push token whenever a customer becomes
+  // authenticated. This fires for BOTH cold-start session restore AND a fresh
+  // login / register / Google sign-in (all funnel through setSession +
+  // setAuthState). Guarded per customer id so a silent token refresh does not
+  // re-register or re-prompt for permission; account switching re-registers for
+  // the new customer; logout (authState !== 'authenticated') resets the guard.
+  useEffect(() => {
+    if (authState !== 'authenticated') {
+      pushSetupForCustomer.current = null;
+      return;
+    }
+    const token = session?.token;
+    const customerId = session?.customer?.id;
+    if (!token || !customerId) return;
+    if (pushSetupForCustomer.current === customerId) return;
+    pushSetupForCustomer.current = customerId;
+    // Fire-and-forget — push failure must never block the UI.
+    setupCustomerPush(token).catch(() => {});
+  }, [authState, session?.token, session?.customer?.id]);
+
+  // ── Push notification tap handler ──────────────────────────────────────────
+  // Uses lazy helpers from pushNotifications.ts — safe no-ops in Expo Go.
+  useEffect(() => {
+    // Foreground + background tap handler
+    responseListener.current = addNotificationResponseListener(handleNotificationTap);
+
+    // Killed-state tap (app launched by notification)
+    handleLastNotificationResponse(handleNotificationTap);
+
+    return () => {
+      responseListener.current?.remove();
+    };
   }, []);
 
   return (
@@ -118,23 +181,49 @@ function RootLayoutInner() {
           <Stack.Screen name="order/[id]" />
           <Stack.Screen name="addresses" />
           <Stack.Screen name="edit-profile" />
+          <Stack.Screen name="complete-profile" />
+          <Stack.Screen name="notifications" />
+          <Stack.Screen name="category/[name]" />
         </Stack>
       </ErrorBoundary>
 
-      {/* Loading overlay sits on top while session is being restored */}
+      {/* Loading overlay — shown while session restore is running.
+           Plain white screen with ActivityIndicator — no custom font used here
+           because fonts are loaded asynchronously in the same effect and are
+           not guaranteed to be available when this overlay first renders. */}
       {authState === 'loading' && (
         <View style={s.overlay}>
-          <ActivityIndicator color="#F47738" size="large" />
+          <ActivityIndicator color="#1A1A1A" size="large" />
         </View>
       )}
     </>
   );
 }
 
+/**
+ * Navigate to the relevant order when a push notification is tapped.
+ * Handles both order_status notifications (from NIVA backend) and any
+ * future notification types.
+ *
+ * Security: the Orders screen fetches the order from the backend using the
+ * authenticated customer's token. The tracking sheet will only display
+ * the order if it belongs to the current customer.
+ */
+function handleNotificationTap(data: Record<string, any> | null) {
+  if (!data) return;
+  if (data.type === 'order_status' && data.orderId) {
+    // Navigate to Orders tab and open the tracking sheet for this order
+    router.push({
+      pathname: '/(tabs)/orders',
+      params: { orderId: data.orderId },
+    });
+  }
+}
+
 const s = StyleSheet.create({
   overlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: '#FFF9F3',
+    backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
   },

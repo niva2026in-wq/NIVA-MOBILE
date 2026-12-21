@@ -1,60 +1,82 @@
 /**
  * Customer Tab Navigator
- * Tabs: Home | Search | Orders | Offers | Profile
- *
- * GUEST BROWSING: Unauthenticated users can access Home, Search, Offers.
- * Orders and Profile prompt login only when tapped while unauthenticated.
- * Cart and Checkout gate authentication at the point of order placement.
+ * Tabs: Home | Search | Orders (centre) | Wallet | Profile
  */
 import React from 'react';
-import { Tabs } from 'expo-router';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { Tabs, router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { GlassTabBar } from '../../src/components/GlassTabBar';
+import { useCart } from '../../src/services/cartStore';
 import { theme } from '../../src/theme';
 
-type IconName = React.ComponentProps<typeof Ionicons>['name'];
+/** Floating cart pill — bottom-right, matches the reference design.
+ *  Shows "🛍 N product(s)" in a black rounded pill above the tab bar.
+ *  Only visible when the cart has items. Tapping navigates to /cart.
+ */
+function FloatingCartBar() {
+  const { totalItems } = useCart();
+  const insets = useSafeAreaInsets();
+  if (totalItems === 0) return null;
 
-const TAB_ICONS: Record<string, { active: IconName; inactive: IconName }> = {
-  index:   { active: 'home',        inactive: 'home-outline' },
-  search:  { active: 'search',      inactive: 'search-outline' },
-  orders:  { active: 'receipt',     inactive: 'receipt-outline' },
-  offers:  { active: 'pricetags',   inactive: 'pricetags-outline' },
-  profile: { active: 'person',      inactive: 'person-outline' },
-};
+  // Sits just above the tab bar: 60px bar height + safe area + 12px gap
+  const bottom = Math.max(insets.bottom, 10) + 60 + 12;
 
-function TabIcon({ name, focused }: { name: string; focused: boolean }) {
-  const icons = TAB_ICONS[name] ?? { active: 'ellipse', inactive: 'ellipse-outline' };
   return (
-    <Ionicons
-      name={focused ? icons.active : icons.inactive}
-      size={22}
-      color={focused ? theme.colors.primary : theme.colors.textMuted}
-    />
+    <TouchableOpacity
+      style={[styles.cartPill, { bottom }]}
+      onPress={() => router.push('/cart')}
+      activeOpacity={0.88}
+    >
+      <Ionicons name="bag-handle" size={16} color="#fff" />
+      <Text style={styles.cartPillText}>
+        {totalItems} {totalItems === 1 ? 'product' : 'products'}
+      </Text>
+    </TouchableOpacity>
   );
 }
 
 export default function TabsLayout() {
   return (
-    <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: theme.colors.primary,
-        tabBarInactiveTintColor: theme.colors.textMuted,
-        tabBarStyle: {
-          backgroundColor: theme.colors.surface,
-          borderTopWidth: 1,
-          borderTopColor: theme.colors.border,
-          height: 62,
-          paddingBottom: 8,
-          paddingTop: 6,
-        },
-        tabBarLabelStyle: { fontSize: 11, fontFamily: theme.fonts.semibold },
-      }}
-    >
-      <Tabs.Screen name="index"   options={{ title: 'Home',    tabBarIcon: ({ focused }) => <TabIcon name="index"   focused={focused} /> }} />
-      <Tabs.Screen name="search"  options={{ title: 'Search',  tabBarIcon: ({ focused }) => <TabIcon name="search"  focused={focused} /> }} />
-      <Tabs.Screen name="orders"  options={{ title: 'Orders',  tabBarIcon: ({ focused }) => <TabIcon name="orders"  focused={focused} /> }} />
-      <Tabs.Screen name="offers"  options={{ title: 'Offers',  tabBarIcon: ({ focused }) => <TabIcon name="offers"  focused={focused} /> }} />
-      <Tabs.Screen name="profile" options={{ title: 'Profile', tabBarIcon: ({ focused }) => <TabIcon name="profile" focused={focused} /> }} />
-    </Tabs>
+    <View style={{ flex: 1 }}>
+      <Tabs
+        screenOptions={{ headerShown: false }}
+        tabBar={(props) => <GlassTabBar {...props} />}
+      >
+        <Tabs.Screen name="index"   options={{ title: 'Home' }} />
+        <Tabs.Screen name="search"  options={{ title: 'Search' }} />
+        <Tabs.Screen name="orders"  options={{ title: 'Orders' }} />
+        <Tabs.Screen name="wallet"  options={{ title: 'Wallet' }} />
+        <Tabs.Screen name="profile" options={{ title: 'Profile' }} />
+      </Tabs>
+      {/* Rendered AFTER Tabs+GlassTabBar so it's always on top */}
+      <FloatingCartBar />
+    </View>
   );
 }
+
+const styles = StyleSheet.create({
+  cartPill: {
+    position: 'absolute',
+    right: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: '#1A1A1A',
+    borderRadius: 24,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.30,
+    shadowRadius: 10,
+    elevation: 50,
+  },
+  cartPillText: {
+    fontFamily: theme.fonts.semibold,
+    fontSize: 14,
+    color: '#fff',
+    letterSpacing: 0.1,
+  },
+});

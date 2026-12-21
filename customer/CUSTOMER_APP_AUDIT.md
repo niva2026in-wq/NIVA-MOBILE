@@ -196,3 +196,59 @@ cd mobile/customer
 npx expo run:android      # with an emulator running, or a device attached
 ```
 If Metro's transformer errors recur, clear caches: `npx expo start -c`.
+
+
+---
+
+# Redesign log — Phases 2–4 (premium UI pass)
+
+Verified each pass with `tsc --noEmit` (strict) and a full `expo export`
+(Android Hermes bundle) so every import, the `@niva/shared` alias and the new
+native modules resolve. No device/emulator run was possible here, so runtime,
+Razorpay, realtime and push are NOT claimed as tested.
+
+## Phase 2 — Design system & navigation
+- **Typography → Gilroy** (website family): copied Regular/Medium/SemiBold/Bold
+  TTFs into `assets/fonts`; `theme.fonts.*` + `_layout` loader updated. App-wide.
+- **Glass 5-tab nav** (`src/components/GlassTabBar.tsx`): frosted `expo-blur`
+  surface, rounded top, hairline, soft shadow, safe-area aware; **Orders centred
+  and elevated**; active orange / inactive grey; instant switch + double-nav
+  guard; state preserved. Added `expo-blur@15.0.8`.
+- **Wallet tab** replaces Offers (balance, tap-to-reveal scratch rewards, ledger
+  via `/api/wallet/transactions`, coupons, streak).
+
+## Phase 3 — First run, address, university, Home
+- `expo-location@~19` added (only new native dep). app.json plugin +
+  `android.permissions` + `AndroidManifest` ACCESS_FINE/COARSE_LOCATION.
+- `services/location.ts` — defensive GPS + reverse-geocode (degrades to manual).
+- `services/selectedAddressStore.tsx` — persisted selected delivery address;
+  wired into the provider tree.
+- `components/AddressPickerSheet.tsx` (rewrite) — native slide-up + backdrop
+  fade; Use current location / Add manually / Saved addresses (selection tick);
+  real `/api/customers/:id/addresses`.
+- `components/UniversitySheet.tsx` — campus gate (real `/api/colleges` +
+  `/api/customers/update/:id`), kept distinct from address selection.
+- `app/(tabs)/index.tsx` (rewrite) — DELIVERING-TO + avatar header, tappable
+  search bar, admin banner carousel (dots + tap action), "What's on your mind?"
+  (real menu categories, icon chips), NIVA Deliveries card, "Restaurants
+  delivering to you" cards; first-run gates (university → address), auto-pick
+  default address for returning users; guest-safe.
+- `nivaApi` — `menuApi.getCategories` (derived from `menu_items`), `searchItems`
+  now matches name OR category. Search tab accepts `?q=` from category chips.
+- `addresses.tsx` — auto-opens add form from the picker (`?add=1`), shows the
+  detected locality, emoji gender toggle replaced with icons.
+
+## Phase 4 — Restaurant & menu
+- `app/restaurant/[id].tsx` (rewrite) — compact info card, Top Picks, in-menu
+  search, veg/non-veg filters, category chips, **two-column virtualized FlatList
+  grid** (1 column on narrow screens), animated ADD→stepper (LayoutAnimation),
+  sticky cart bar above the safe area, vendor-mismatch dialog preserved,
+  college-aware pricing/status preserved. No emoji; Ionicons throughout.
+
+## Build readiness (signing inspected, keys untouched)
+- `android/app/release.keystore` + `keystore.properties` exist; `build.gradle`
+  `release` loads them. `applicationId com.niva2026.app`, versionCode 1,
+  versionName 1.0.0 — all preserved. Release credentials appear available.
+- Native modules (`expo-blur`, `expo-location`) autolink via
+  `autolinkLibrariesWithApp()`. A signed APK/AAB still needs an actual
+  gradle/EAS build on a machine with the Android toolchain — not run here.

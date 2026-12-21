@@ -96,6 +96,12 @@ function Header({ subtitle }: { subtitle: string | null }) {
   );
 }
 
+// Fixed promotional waivers shown on EVERY order (display-only; never added to
+// the payable amount). Delivery ₹10 → FREE, GST ₹9 → FREE, so total savings ₹19.
+const PROMO_DELIVERY_REF = 10;
+const PROMO_GST_REF = 9;
+const PROMO_SAVINGS = PROMO_DELIVERY_REF + PROMO_GST_REF; // ₹19
+
 function BillRow({ label, value, accent, muted }: { label: string; value: string; accent?: boolean; muted?: boolean }) {
   return (
     <View style={cv.billRow}>
@@ -218,11 +224,14 @@ function CartCheckoutScreen() {
   // reflects the correct campus pricing.
   useEffect(() => {
     let alive = true;
-    pricingApi.getCollegeConfig(collegeId)
+    // Pass the restaurant as a fallback so, when the customer's college is
+    // unknown, the displayed config resolves to the SAME college create-order
+    // will charge — keeping the cart breakdown and the Razorpay amount in sync.
+    pricingApi.getCollegeConfig(collegeId, orderVendorId)
       .then((cfg) => { if (alive) setPricingCfg(cfg); })
       .catch(() => {}); // falls back to null → hardcoded defaults in render
     return () => { alive = false; };
-  }, [collegeId]);
+  }, [collegeId, orderVendorId]);
 
   useEffect(() => {
     setSelectedSlotInstanceId(''); setSelectedSlotLabel(''); setSelectedSlotDate('');
@@ -376,10 +385,13 @@ function CartCheckoutScreen() {
   const getDeliveryFee = () => {
     if (deliveryType === 'room') return roomFee;
     if (deliveryType === 'block') {
-      // Show the selected block's fee_upto as the display estimate.
-      // The backend recomputes the actual charge at order creation.
+      // Mirror the backend exactly: packets > threshold → fee_above, else fee_upto
+      // (packets = total item quantity). Previously only fee_upto was shown, so a
+      // >threshold block order displayed LESS than Razorpay actually charged.
       const sel = blocks.find((b) => b.name === deliveryBlock);
-      return sel?.fee_upto ?? 9; // ₹9 fallback while loading or no block selected
+      if (!sel) return 9; // fallback while loading / no block selected
+      const threshold = Number(sel.packet_threshold) || 4;
+      return totalItems > threshold ? Number(sel.fee_above) : Number(sel.fee_upto);
     }
     // Normal delivery — from config
     return pricingCfg ? Number(pricingCfg.normal_delivery_fee) : 0;
@@ -404,9 +416,32 @@ function CartCheckoutScreen() {
     if (paymentMethod !== 'cod') return 0;
     if (!pricingCfg || !pricingCfg.cod_advance_enabled) return 0;
     const flat = Number(pricingCfg.cod_flat_amount);
-    // Mirror the backend fallback: if flat is 0 or missing (misconfiguration),
-    // show the same Rs.9 default the backend will actually charge via Razorpay.
-    return flat > 0 ? flat : 9;
+    const flatSafe = flat > 0 ? flat : 9; // backend's Rs.9 misconfig fallback
+    // Mirror backend pricing.calculateFoodsCodAdvance EXACTLY so the "Pay Now"
+    // advance shown here equals what the backend charges via Razorpay:
+    //   foodValue (= subtotal − coupon discount) <= threshold → flat
+    //   foodValue >  threshold                                → percent × foodValue
+    // Integer-paise arithmetic, identical to the server. Previously this always
+    // showed the flat amount, which UNDERSTATED the advance for COD orders over
+    // the ₹500 threshold (server charges 4%) — causing the Razorpay sheet to
+    // demand more than the cart displayed.
+    //
+    // Reference couponApplied?.discount directly (not the `couponDiscount`
+    // const declared below) to avoid a temporal-dead-zone error, since this
+    // runs during render before that declaration.
+    const discount = couponApplied?.discount ?? 0;
+    const threshold = Number(pricingCfg.cod_flat_threshold);
+    const thresholdRupees = threshold > 0 ? threshold : 500;
+    const percent = Number(pricingCfg.cod_percent) || 0.04;
+    const foodValueRupees = Math.max(subtotal - discount, 0);
+    const basePaise = Math.round(foodValueRupees * 100);
+    const flatPaise = Math.round(flatSafe * 100);
+    const thresholdPaise = Math.round(thresholdRupees * 100);
+    let advancePaise = basePaise <= thresholdPaise
+      ? flatPaise
+      : Math.round(basePaise * percent);
+    if (advancePaise <= 0 && flatPaise > 0) advancePaise = flatPaise;
+    return advancePaise / 100;
   })();
   const codAdvanceRef = pricingCfg ? Number(pricingCfg.cod_advance_ref) : 9;
 
@@ -430,22 +465,46 @@ function CartCheckoutScreen() {
     return Math.round(base * Number(pricingCfg.gst_percent) * 100) / 100;
   })();
 
-  // ── Savings calculation ───────────────────────────────────────────────────────
-  // Only count genuine savings where a reference > actual.
-  // Block delivery: reference isn't known upfront, so exclude from fee savings.
-  const feeSavings = (() => {
-    if (deliveryType === 'block') return 0; // block fee is per-block, no universal ref
-    let saved = 0;
-    if (deliveryFeeRef > deliveryFee) saved += deliveryFeeRef - deliveryFee;
-    if (paymentMethod === 'online' && platformFeeRef > platformFee) saved += platformFeeRef - platformFee;
-    if (paymentMethod === 'cod') {
-      const codRef = pricingCfg?.cod_advance_ref ?? 9;
-      if (codRef > codAdvanceDisplayed) saved += codRef - codAdvanceDisplayed;
-    }
-    return Math.round(saved * 100) / 100;
-  })();
+  // ── Dynamic savings calculation ──────────────────────────────────────────────
+  // Minimum is always ₹19 (₹10 delivery promo + ₹9 GST promo).
+  // Additional savings come from two backend-waived charges:
+  //   1. prepaid_percent × subtotal (online only) — e.g. Amrita 9% × ₹100 = ₹9 extra
+  //   2. normal_delivery_fee from config — the backend forces ₹0 for normal delivery
+  //      regardless of campus (Amrita charges ₹30 normally, so saving = ₹30)
+  const prepaidPercentSaved = paymentMethod === 'online' && pricingCfg
+    ? Math.round(subtotal * (Number(pricingCfg.prepaid_percent) || 0))
+    : 0;
+  const normalDeliverySaved = deliveryType === 'normal' && pricingCfg
+    ? Math.max(0, Number(pricingCfg.normal_delivery_fee) - 0)
+    : 0;
+  // The delivery ref shown in the bill is max(PROMO_DELIVERY_REF, normal_delivery_fee),
+  // so the savings message must use that same value (not the fixed ₹10) to stay consistent.
+  const deliverySaving = deliveryType === 'normal'
+    ? Math.max(PROMO_DELIVERY_REF, Number(pricingCfg?.normal_delivery_fee ?? 0))
+    : PROMO_DELIVERY_REF;
+  const totalDisplaySavings = Math.round(
+    (deliverySaving + PROMO_GST_REF + prepaidPercentSaved + couponDiscount) * 100,
+  ) / 100;
 
-  const total = Math.max(0, subtotal + deliveryFee + platformFee + handlingCharge + gstAmount - couponDiscount);
+  // Delivery fee (normal) and GST are FIXED promotional waivers — always ₹0
+  // payable — so they are NEVER added to the total. Room/Block delivery IS a
+  // real, payable premium charge. This mirrors the backend finalAmount exactly
+  // (food subtotal + room/block + platform + handling − coupon), so the
+  // displayed "To Pay" equals the amount the backend sends to Razorpay.
+  const chargedDeliveryFee = deliveryType === 'normal' ? 0 : deliveryFee;
+  const total = Math.max(0, subtotal + chargedDeliveryFee + platformFee + handlingCharge - couponDiscount);
+
+  // ── COD split amounts ─────────────────────────────────────────────────────
+  // For COD orders the customer pays in two steps:
+  //   • "Pay Now" online (Razorpay): advance + delivery charges + handling
+  //   • "Pay When Food Arrives" (cash to partner): food subtotal − coupon
+  // This mirrors the backend totalRazorpayAmountRupees = advance + delivery + handling.
+  const codPayNow = paymentMethod === 'cod'
+    ? Math.max(0, codAdvanceDisplayed + chargedDeliveryFee + handlingCharge)
+    : 0;
+  const codPayAtDoor = paymentMethod === 'cod'
+    ? Math.max(0, subtotal - couponDiscount)
+    : 0;
 
   const hostelTypeForOrder = (): 'boys' | 'girls' | null =>
     deliveryType === 'room' && selectedAddress?.hostel_type ? normalizeGender(selectedAddress.hostel_type) : null;
@@ -1050,47 +1109,81 @@ function CartCheckoutScreen() {
             <Text style={cv.cardTitle}>Bill Details</Text>
             <BillRow label="Item total" value={`₹${subtotal}`} />
             {session && (
-              deliveryType === 'block'
-                ? <BillRow label="Delivery fee" value={deliveryFee > 0 ? `₹${deliveryFee}` : 'Free'} />
-                : <BillRowFree label="Delivery fee" actualAmount={deliveryFee} refAmount={deliveryFeeRef} />
+              <>
+                {/* Delivery fee — shows actual config delivery fee struck through,
+                    minimum ₹10 reference so the promo is always visible even when
+                    the campus normal_delivery_fee is configured as ₹0. */}
+                <BillRowFree
+                  label="Delivery fee"
+                  actualAmount={0}
+                  refAmount={deliveryType === 'normal'
+                    ? Math.max(PROMO_DELIVERY_REF, Number(pricingCfg?.normal_delivery_fee ?? 0))
+                    : PROMO_DELIVERY_REF}
+                />
+                {/* Premium room/block delivery is a separate, payable charge */}
+                {deliveryType === 'room' && chargedDeliveryFee > 0 && (
+                  <BillRow label="Room delivery (to your door)" value={`₹${chargedDeliveryFee}`} />
+                )}
+                {deliveryType === 'block' && (
+                  <BillRow
+                    label={`Block delivery${deliveryBlock ? ` · ${deliveryBlock}` : ''}`}
+                    value={chargedDeliveryFee > 0 ? `₹${chargedDeliveryFee}` : 'Free'}
+                  />
+                )}
+                {/* GST charges — fixed promo ref ₹9, always FREE */}
+                <BillRowFree label="GST charges" actualAmount={0} refAmount={PROMO_GST_REF} />
+                {/* Service / prepaid charge — only shown when the college has a
+                    non-zero prepaid_percent so the customer can see exactly what
+                    they're saving (e.g. Amrita 9% × ₹200 = ₹18 → ~~₹18~~ FREE). */}
+                {paymentMethod === 'online' && prepaidPercentSaved > 0 && (
+                  <BillRowFree label="Service charge" actualAmount={0} refAmount={prepaidPercentSaved} />
+                )}
+                {paymentMethod === 'online' && (
+                  <BillRowFree label="Platform fee" actualAmount={platformFee} refAmount={platformFeeRef} />
+                )}
+                {paymentMethod === 'cod' && (
+                  <BillRowFree label="COD advance" actualAmount={codAdvanceDisplayed} refAmount={codAdvanceRef} />
+                )}
+                {handlingCharge > 0 && (
+                  <BillRow label="Handling charge" value={`₹${handlingCharge}`} />
+                )}
+                {couponApplied && <BillRow label={`Coupon (${couponApplied.code})`} value={`−₹${couponDiscount}`} accent />}
+              </>
             )}
-            {session && paymentMethod === 'online' && (
-              <BillRowFree label="Platform fee" actualAmount={platformFee} refAmount={platformFeeRef} />
-            )}
-            {session && paymentMethod === 'cod' && (
-              <BillRowFree label="COD advance" actualAmount={codAdvanceDisplayed} refAmount={codAdvanceRef} />
-            )}
-            {couponApplied && <BillRow label={`Coupon (${couponApplied.code})`} value={`−₹${couponDiscount}`} accent />}
-            {session && handlingCharge > 0 && (
-              <BillRow label="Handling charge" value={`₹${handlingCharge}`} />
-            )}
-            {session && gstAmount > 0 && (
-              <BillRow
-                label={`GST (${Math.round(Number(pricingCfg!.gst_percent) * 100)}%)`}
-                value={`₹${gstAmount.toFixed(2)}`}
-              />
-            )}
-            {/* Only show the "confirmed by NIVA" placeholder when config hasn't loaded yet */}
-            {session && !pricingCfg && (
-              <BillRow label="Taxes & charges" value="Calculated at checkout" muted />
-            )}
-            {(feeSavings > 0 || couponDiscount > 0) && session && (
+            {session && (
               <View style={cv.savingsRow}>
                 <Ionicons name="pricetag" size={13} color="#16A34A" />
                 <Text style={cv.savingsText}>
-                  {feeSavings > 0 && couponDiscount > 0
-                    ? `You save ₹${Math.round((feeSavings + couponDiscount) * 100) / 100} on this order!`
-                    : feeSavings > 0
-                      ? `You save ₹${feeSavings} in fees!`
-                      : `You save ₹${couponDiscount} with the coupon!`}
+                  {`You're saving ₹${totalDisplaySavings} on this order!`}
                 </Text>
               </View>
             )}
             <View style={cv.totalSep} />
-            <View style={cv.billRow}>
-              <Text style={cv.totalLabel}>{session ? 'To Pay' : 'Subtotal'}</Text>
-              <Text style={cv.totalValue}>₹{session ? total : subtotal}</Text>
-            </View>
+            {/* COD: two separate totals — what goes to Razorpay vs what the partner collects */}
+            {session && paymentMethod === 'cod' ? (
+              <>
+                <View style={cv.billRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={cv.totalLabel}>Pay Now</Text>
+                    <Text style={cv.codPayNowSub}>Online via Razorpay</Text>
+                  </View>
+                  <Text style={cv.totalValue}>₹{codPayNow}</Text>
+                </View>
+                <View style={cv.codSep} />
+                <View style={cv.billRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={cv.codAtDoorLabel}>Pay When Food Arrives</Text>
+                    <Text style={cv.codPayNowSub}>Cash to delivery partner</Text>
+                  </View>
+                  <Text style={cv.codAtDoorValue}>₹{codPayAtDoor}</Text>
+                </View>
+              </>
+            ) : (
+              <View style={cv.billRow}>
+                <Text style={cv.totalLabel}>{session ? 'To Pay' : 'Subtotal'}</Text>
+                <Text style={cv.totalValue}>₹{session ? total : subtotal}</Text>
+              </View>
+            )}
             <Text style={cv.billNote}>Final amount is confirmed securely by NIVA at payment.</Text>
           </View>
         </ScrollView>
@@ -1146,8 +1239,8 @@ function CartCheckoutScreen() {
             ) : (
               <View style={cv.placeBtnInner}>
                 <View style={cv.placeBtnAmtWrap}>
-                  <Text style={cv.placeBtnAmt}>₹{session ? total : subtotal}</Text>
-                  <Text style={cv.placeBtnAmtLabel}>TOTAL</Text>
+                  <Text style={cv.placeBtnAmt}>₹{session ? (paymentMethod === 'cod' ? codPayNow : total) : subtotal}</Text>
+                  <Text style={cv.placeBtnAmtLabel}>{paymentMethod === 'cod' && session ? 'PAY NOW' : 'TOTAL'}</Text>
                 </View>
                 <View style={cv.placeBtnDivider} />
                 <Text style={cv.placeBtnText}>{!session ? 'Login / Sign Up' : 'Place Order'}</Text>
@@ -1241,8 +1334,10 @@ function openRazorpay({
   onSuccess: (res: any) => void; onDismiss: () => void; onError: (err: any) => void;
 }) {
   try {
+    // Platform-split: native → react-native-razorpay; web → Razorpay Checkout.js.
+    // Both expose the same `.open(options).then().catch()` contract.
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const RazorpayCheckout = require('react-native-razorpay').default;
+    const RazorpayCheckout = require('../src/services/razorpayCheckout').default;
     // IMPORTANT: Do NOT pass `method` — that restricts available payment options.
     // UPI visibility depends on the Razorpay merchant account having UPI enabled
     // in the Razorpay Dashboard → Settings → Payment Methods. No code change
@@ -1375,6 +1470,12 @@ const cv = StyleSheet.create({
   totalLabel: { fontFamily: theme.fonts.bold, fontSize: theme.fontSize.md, color: theme.colors.textPrimary },
   totalValue: { fontFamily: theme.fonts.bold, fontSize: theme.fontSize.lg, color: theme.colors.textPrimary },
   billNote: { fontFamily: theme.fonts.regular, fontSize: theme.fontSize.xs, color: theme.colors.textMuted, marginTop: 10 },
+
+  // ── COD split totals ───────────────────────────────────────────────────────
+  codSep: { height: StyleSheet.hairlineWidth, backgroundColor: '#E8E8E8', marginVertical: 10 },
+  codPayNowSub: { fontFamily: theme.fonts.regular, fontSize: theme.fontSize.xs, color: theme.colors.textMuted, marginTop: 1 },
+  codAtDoorLabel: { fontFamily: theme.fonts.semibold, fontSize: theme.fontSize.sm, color: theme.colors.textSecondary },
+  codAtDoorValue: { fontFamily: theme.fonts.semibold, fontSize: theme.fontSize.md, color: theme.colors.textSecondary },
 
   // ── FREE display ──────────────────────────────────────────────────────────
   freeWrap: { flexDirection: 'row', alignItems: 'center', gap: 5 },

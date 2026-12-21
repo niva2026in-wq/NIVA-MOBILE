@@ -29,6 +29,10 @@ export interface Order {
   customer_phone: string;
   customer_email: string;
   customer_college?: string;
+  /** Structured college the order belongs to (set at checkout, validated vs allocation). */
+  college_id?: string;
+  /** Display name resolved from college_id (falls back to customer_college for legacy rows). */
+  college_name?: string;
   room_number?: string;
   hostel_name?: string;
   hostel_type?: 'boys' | 'girls';
@@ -69,6 +73,9 @@ export interface Order {
   qr_used?: boolean;
   qr_handover_verified?: boolean;
   qr_handover_partner_id?: string;
+  // Delivery OTP (Room & Block only). Present on the CUSTOMER app's order object
+  // for the owning customer while the order is active; never sent to partners.
+  delivery_otp?: string;
   // Enriched fields from backend
   restaurant_phone?: string;
 }
@@ -81,6 +88,10 @@ export interface Restaurant {
   restaurant_available?: boolean;
   is_active?: boolean;
   owner_phone?: string;
+  // badge_url is the restaurant logo (shown on customer product cards and the
+  // restaurant detail page). image_url is the cover image (admin-managed).
+  badge_url?: string | null;
+  image_url?: string | null;
 }
 
 export interface Partner {
@@ -104,8 +115,9 @@ export interface Partner {
 export interface MenuItem {
   id: string;
   name: string;
+  description?: string | null;
   category: string;
-  image_url?: string;
+  image_url?: string | null;
   is_veg: boolean;
   in_stock: boolean;
   price: number;
@@ -177,6 +189,14 @@ export interface Customer {
   email: string;
   phone?: string;
   college?: string;
+  /** Authoritative structured college selection (customers.college_id). */
+  college_id?: string;
+  /**
+   * Customer gender — stored in the DB `customers.gender` column.
+   * Values: 'male' | 'female' | 'other' | 'prefer_not_to_say'
+   * NULL for customers registered before migration 034.
+   */
+  gender?: string;
   created_at?: string;
   updated_at?: string;
 }

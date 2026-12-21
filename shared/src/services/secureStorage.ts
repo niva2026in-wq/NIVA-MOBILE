@@ -1,25 +1,31 @@
 /**
  * Secure Storage Service
- * Wraps expo-secure-store for token/session persistence.
- * Never stores passwords in plaintext.
+ * Persists tokens/sessions. Never stores passwords in plaintext.
+ *
+ * The underlying primitive is resolved per-platform by Metro:
+ *   native  →  secureStoreAdapter.ts      (expo-secure-store: Keychain/Keystore)
+ *   web     →  secureStoreAdapter.web.ts  (localStorage)
+ * so this file — and every caller of saveCustomerSession / loadCustomerSession /
+ * clearSession — is identical on Android and in the browser.
  */
-import * as SecureStore from 'expo-secure-store';
+import { setItemAsync, getItemAsync, deleteItemAsync } from './secureStoreAdapter';
 import { STORAGE_KEYS } from '../constants';
 import type { RestaurantSession, PartnerSession, CustomerSession } from '../types';
 
-// expo-secure-store key names must be alphanumeric + underscore, max 255 chars
+// Storage key names must be alphanumeric + underscore, max 255 chars
+// (an expo-secure-store constraint; harmless and consistent on web too).
 const sanitizeKey = (key: string) => key.replace(/[^a-zA-Z0-9_]/g, '_');
 
 export async function setSecure(key: string, value: string): Promise<void> {
-  await SecureStore.setItemAsync(sanitizeKey(key), value);
+  await setItemAsync(sanitizeKey(key), value);
 }
 
 export async function getSecure(key: string): Promise<string | null> {
-  return SecureStore.getItemAsync(sanitizeKey(key));
+  return getItemAsync(sanitizeKey(key));
 }
 
 export async function deleteSecure(key: string): Promise<void> {
-  await SecureStore.deleteItemAsync(sanitizeKey(key));
+  await deleteItemAsync(sanitizeKey(key));
 }
 
 // ─── Session helpers ──────────────────────────────────────────────────────────

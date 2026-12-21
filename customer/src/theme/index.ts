@@ -13,13 +13,13 @@
 import { NIVA_COLORS } from '@niva/shared';
 
 export const colors = {
-  // Brand (customer)
-  primary: '#F47738',        // NIVA orange — primary actions, accents
-  primaryDark: '#D85F22',    // pressed / emphasis
-  primarySoft: '#FEEFE4',    // tinted backgrounds, chips
+  // Brand (customer) — premium black-and-white palette
+  primary: '#1A1A1A',        // near-black — primary actions, active states
+  primaryDark: '#000000',    // pure black — pressed / emphasis
+  primarySoft: '#F5F5F5',    // light grey — tinted backgrounds, chips
   ink: '#202124',            // near-black for headings / primary text
   surface: '#FFFFFF',        // cards
-  background: '#FFF9F3',      // warm app background
+  background: '#FFF9F3',      // warm app background (home screen keeps its warmth)
   backgroundAlt: '#FBF2EA',  // alternate warm section background
 
   // Text
@@ -67,19 +67,23 @@ export const radii = {
 } as const;
 
 /**
- * Typography. We ship a single display/body family via expo-font so the UI
- * looks consistent across OEM Android devices. Loaded in app/_layout.tsx.
+ * Typography — Gilroy.
  *
- * Montserrat is used because the TTFs already live in the NIVA repo and are
- * proven to load across the partner/restaurant apps. The master spec prefers
- * Jakarta Sans / Inter — swap the four TTFs and these names to adopt it later;
- * nothing else in the design system needs to change.
+ * NIVA's brand face is Gilroy, the same family the website ships
+ * (NIVA-Frontend/public/gilroy). The four TTFs are copied into
+ * assets/fonts and loaded via expo-font in app/_layout.tsx so the customer
+ * app reads as the same product as the website across every OEM Android
+ * device. Weight usage:
+ *   regular   → body copy, descriptions
+ *   medium    → secondary / supporting text
+ *   semibold  → section headings, labels
+ *   bold      → titles, prices, primary actions
  */
 export const fonts = {
-  regular: 'Montserrat-Regular',
-  medium: 'Montserrat-Medium',
-  semibold: 'Montserrat-SemiBold',
-  bold: 'Montserrat-Bold',
+  regular: 'Gilroy-Regular',
+  medium: 'Gilroy-Medium',
+  semibold: 'Gilroy-SemiBold',
+  bold: 'Gilroy-Bold',
 } as const;
 
 export const fontSize = {

@@ -414,7 +414,8 @@ function SectionCard({ title, children }: { title: string; children: React.React
 
 function openRazorpay({ key, amount, orderId, name, description, customerName, customerEmail, customerPhone, onSuccess, onDismiss, onError }: any) {
   try {
-    const RazorpayCheckout = require('react-native-razorpay').default;
+    // Platform-split: native → react-native-razorpay; web → Razorpay Checkout.js.
+    const RazorpayCheckout = require('../src/services/razorpayCheckout').default;
     RazorpayCheckout.open({ description, currency: 'INR', key, amount: String(amount), name, order_id: orderId, prefill: { email: customerEmail, contact: customerPhone, name: customerName }, theme: { color: '#F47738' } })
       .then(onSuccess)
       .catch((err: any) => { if (err?.code === 0) onDismiss(); else onError(err); });

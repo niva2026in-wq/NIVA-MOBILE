@@ -14,9 +14,10 @@
  */
 import React, {
   createContext, useContext, useState, useCallback,
-  useEffect, useMemo, ReactNode,
+  useEffect, useMemo, useRef, ReactNode,
 } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { menuApi } from './nivaApi';
 
 const CART_KEY = 'niva_cart_v2';
 
@@ -52,6 +53,14 @@ export type AddToCartResult =
   | { ok: true }
   | { ok: false; reason: 'vendor_mismatch'; currentVendorId: string; currentRestaurantName?: string };
 
+/** A price that changed during a DB refresh. Used to show banners to the user. */
+export interface PriceChange {
+  id: string;
+  name: string;
+  oldPrice: number;
+  newPrice: number;
+}
+
 const EMPTY: CartState = {
   vendorId: null, restaurantId: null, restaurantName: null, items: [], updatedAt: 0,
 };
@@ -69,6 +78,12 @@ interface CartStore {
   clearCart: () => void;
   replaceCart: (vendorId: string, item: CartItem, restaurantName?: string) => void;
   isLoading: boolean;
+  /**
+   * Refresh cart item prices from the backend (college-aware). Call on cart open
+   * to ensure the displayed price matches what the backend will charge at checkout.
+   * Returns the list of items whose price changed so the UI can notify the user.
+   */
+  refreshPrices: (restaurantId: string | null, collegeId: string | null) => Promise<{ changed: boolean; priceChanges: PriceChange[] }>;
 }
 
 const CartContext = createContext<CartStore | null>(null);
@@ -76,6 +91,10 @@ const CartContext = createContext<CartStore | null>(null);
 export function CartProvider({ children }: { children: ReactNode }) {
   const [cart, setCart] = useState<CartState>(EMPTY);
   const [isLoading, setIsLoading] = useState(true);
+
+  // Mirror of cart state accessible from async callbacks without stale closure risk.
+  const cartRef = useRef<CartState>(EMPTY);
+  useEffect(() => { cartRef.current = cart; }, [cart]);
 
   // ── Hydrate from AsyncStorage on mount ──────────────────────────────────
   useEffect(() => {
@@ -159,6 +178,52 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const totalItems = useMemo(() => cart.items.reduce((s, i) => s + i.quantity, 0), [cart.items]);
   const subtotal   = useMemo(() => cart.items.reduce((s, i) => s + i.price * i.quantity, 0), [cart.items]);
 
+  /**
+   * Refresh cart item prices from the backend using the college-aware menu endpoint.
+   * This is the mobile equivalent of the website's `refreshCartPricesCollegeAware`.
+   * Uses the existing `/api/restaurant-portal/restaurants/:id/menu?collegeId=`
+   * endpoint which applies `menu_item_college_overrides` — matching exactly what
+   * the backend charges at checkout.
+   */
+  const refreshPrices = useCallback(async (
+    restaurantId: string | null,
+    collegeId: string | null,
+  ): Promise<{ changed: boolean; priceChanges: PriceChange[] }> => {
+    if (!restaurantId) return { changed: false, priceChanges: [] };
+    const currentItems = cartRef.current.items;
+    if (currentItems.length === 0) return { changed: false, priceChanges: [] };
+
+    try {
+      const result = await menuApi.getMenuWithStatus(restaurantId, collegeId);
+      const priceMap = new Map(
+        (result.items || []).map((i: any) => [String(i.id), Number(i.price)])
+      );
+
+      const priceChanges: PriceChange[] = [];
+      let hasChanges = false;
+      const updatedItems = currentItems.map((item) => {
+        const newPrice = priceMap.get(String(item.id));
+        if (newPrice == null || !Number.isFinite(newPrice)) return item;
+        // Integer paise comparison to avoid floating-point noise.
+        if (Math.round(newPrice * 100) !== Math.round(item.price * 100)) {
+          hasChanges = true;
+          priceChanges.push({ id: item.id, name: item.name, oldPrice: item.price, newPrice });
+          return { ...item, price: newPrice };
+        }
+        return item;
+      });
+
+      if (hasChanges) {
+        const next: CartState = { ...cartRef.current, items: updatedItems, updatedAt: Date.now() };
+        setCart(next);
+        AsyncStorage.setItem(CART_KEY, JSON.stringify(next)).catch(() => {});
+      }
+      return { changed: hasChanges, priceChanges };
+    } catch {
+      return { changed: false, priceChanges: [] };
+    }
+  }, []);
+
   const value = useMemo<CartStore>(() => ({
     items: cart.items,
     vendorId: cart.vendorId,
@@ -166,7 +231,8 @@ export function CartProvider({ children }: { children: ReactNode }) {
     restaurantName: cart.restaurantName,
     totalItems, subtotal,
     addItem, removeItem, updateQuantity, clearCart, replaceCart, isLoading,
-  }), [cart, totalItems, subtotal, addItem, removeItem, updateQuantity, clearCart, replaceCart, isLoading]);
+    refreshPrices,
+  }), [cart, totalItems, subtotal, addItem, removeItem, updateQuantity, clearCart, replaceCart, isLoading, refreshPrices]);
 
   return <CartContext.Provider value={value}>{children}</CartContext.Provider>;
 }

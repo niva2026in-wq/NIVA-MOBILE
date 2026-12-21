@@ -8,33 +8,43 @@ export const SUPABASE_ANON_KEY = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? ''
 // Siren timing
 export const SIREN_DURATION_MS = 60_000; // 60 seconds
 
-// Order status human labels
+// Order status human labels — keep in sync with backend status values.
+// 'pending' and 'placed' are the same initial state; show both as 'Placed'.
+// 'taken' is the backend value saved when a restaurant accepts an order.
 export const ORDER_STATUS_LABELS: Record<string, string> = {
-  placed: 'New Order',
-  taken: 'Accepted',
-  prepared: 'Prepared',
+  pending:           'Placed',
+  placed:            'Placed',
+  taken:             'Accepted',
+  preparing:         'Preparing',
+  prepared:          'Prepared',
   arrived_at_campus: 'Arrived at Campus',
-  out_for_delivery: 'Out for Delivery',
-  delivered: 'Delivered',
-  cancelled: 'Cancelled',
+  out_for_delivery:  'Out for Delivery',
+  delivered:         'Delivered',
+  cancelled:         'Cancelled',
+  rejected:          'Rejected',
 };
 
 // Status color mapping (maps to a semantic color key)
 export const ORDER_STATUS_COLORS: Record<string, string> = {
-  placed: '#F59E0B',      // amber — new/pending
-  taken: '#3B82F6',       // blue — accepted
-  prepared: '#8B5CF6',    // purple — prepared
-  arrived_at_campus: '#06B6D4', // cyan — arrived
-  out_for_delivery: '#F97316', // orange — in transit
-  delivered: '#10B981',   // green — done
-  cancelled: '#EF4444',   // red — cancelled
+  pending:           '#F59E0B',      // amber — placed/new
+  placed:            '#F59E0B',      // amber — placed/new
+  taken:             '#3B82F6',       // blue — accepted
+  preparing:         '#8B5CF6',       // purple — preparing
+  prepared:          '#8B5CF6',       // purple — prepared
+  arrived_at_campus: '#06B6D4',       // cyan — arrived
+  out_for_delivery:  '#F97316',       // orange — in transit
+  delivered:         '#10B981',       // green — done
+  cancelled:         '#EF4444',       // red — cancelled
+  rejected:          '#EF4444',       // red — rejected
 };
 
-// Delivery type labels
+// Delivery type labels — single source of truth shared by the Customer,
+// Restaurant and Partner apps. Block Delivery is identified as "TB" across the
+// apps (this is the order-type badge; the underlying delivery_type stays 'block').
 export const DELIVERY_TYPE_LABELS: Record<string, string> = {
   room: 'Room Delivery',
   normal: 'Normal Delivery',
-  block: 'Block Delivery',
+  block: 'TB',
 };
 
 // Delivery slots (matching backend)
