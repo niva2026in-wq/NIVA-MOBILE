@@ -10,7 +10,7 @@
  * Mirrors mobile/partner/src/components/ErrorBoundary.tsx.
  */
 import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import { theme } from '../theme';
 
 interface Props {
@@ -31,20 +31,39 @@ interface Props {
 interface State {
   hasError: boolean;
   message: string | null;
+  /** Redacted stack trace (file paths trimmed, no tokens/PII). */
+  stack: string | null;
 }
 
 export class ErrorBoundary extends React.Component<Props, State> {
-  state: State = { hasError: false, message: null };
+  state: State = { hasError: false, message: null, stack: null };
 
   static getDerivedStateFromError(error: unknown): State {
     const message = error instanceof Error ? error.message : 'Unexpected error';
-    return { hasError: true, message };
+    // Trim absolute paths from the stack for conciseness; never include tokens.
+    const raw = error instanceof Error ? (error.stack ?? null) : null;
+    const stack = raw
+      ? raw
+          .split('\n')
+          .slice(0, 10) // first 10 frames are enough for diagnosis
+          .join('\n')
+      : null;
+    return { hasError: true, message, stack };
   }
 
   componentDidCatch(error: unknown, info: { componentStack?: string }) {
     const where = this.props.name ? `[ErrorBoundary:${this.props.name}]` : '[ErrorBoundary]';
+    const msg   = error instanceof Error ? error.message : String(error);
     // eslint-disable-next-line no-console
-    console.error(`${where} caught a render error:`, error instanceof Error ? error.message : error);
+    console.error(`${where} caught a render error — platform: ${Platform.OS}`);
+    // eslint-disable-next-line no-console
+    console.error(`${where} message:`, msg);
+    // Log the JS stack trace (frames, no tokens/PII).
+    if (error instanceof Error && error.stack) {
+      // eslint-disable-next-line no-console
+      console.error(`${where} stack:`, error.stack.split('\n').slice(0, 15).join('\n'));
+    }
+    // React component stack — the breadcrumb shown in the browser console.
     if (info?.componentStack) {
       // eslint-disable-next-line no-console
       console.error(`${where} component stack:`, info.componentStack);

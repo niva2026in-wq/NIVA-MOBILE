@@ -449,7 +449,7 @@ export default function HomeScreen() {
           <View style={s.list}>
             {[0, 1, 2].map((k) => <RestaurantSkeleton key={k} />)}
           </View>
-        ) : restaurants.length === 0 ? (
+        ) : allRestaurants.length === 0 ? (
           <View style={s.emptyWrap}>
             <Ionicons name="storefront-outline" size={48} color="#D1D5DB" />
             <Text style={s.emptyTitle}>No restaurants yet</Text>
