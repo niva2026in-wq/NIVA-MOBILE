@@ -1,9 +1,15 @@
 // ─── Shared NIVA Constants ────────────────────────────────────────────────────
 // Keep in sync with backend delivery slots and status labels.
 
-export const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'https://niva-backend.vercel.app';
+export const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'https://niva-backend.orangedune-d5de05d4.eastasia.azurecontainerapps.io';
 export const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL ?? 'https://nznofcpwjlidmlbkvwtg.supabase.co';
-export const SUPABASE_ANON_KEY = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '';
+// The anon key is a PUBLIC publishable key — safe to commit and use in browser code.
+// It is intentionally included as a hard-coded fallback so that production Vercel
+// builds (which do not load .env files from the repo) always receive a valid key.
+// Never put the service_role / sb_secret key here.
+export const SUPABASE_ANON_KEY =
+  process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ??
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im56bm9mY3B3amxpZG1sYmt2d3RnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjY0MjM3MDgsImV4cCI6MjA4MTk5OTcwOH0.TYJz5W_kOCnZGSxUVd_huI2t843LZrm69Skxbn40E-c';
 
 // Siren timing
 export const SIREN_DURATION_MS = 60_000; // 60 seconds

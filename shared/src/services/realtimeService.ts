@@ -12,23 +12,62 @@
  *   Without a JWT on the realtime connection, auth.uid() is null and Supabase
  *   silently drops all UPDATE events for the customer's orders.
  *   Call setRealtimeAuth(session.token) once after login to fix this.
+ *
+ * Client injection (to reduce GoTrueClient instances on web):
+ *   Call setRealtimeClient(existingClient) early in app startup to have the
+ *   realtime service reuse a client created elsewhere (e.g. customerSupabaseClient).
+ *   This eliminates the 4th GoTrueClient instance in the customer web app.
+ *   If setRealtimeClient() is never called, the service creates its own client
+ *   lazily on first use (existing behaviour for partner/restaurant apps).
  */
 
 import { createClient, RealtimeChannel } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../constants';
 
-// One shared Supabase client for realtime only (uses anon key, read-only pubsub)
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: {
-    persistSession: false,
-    autoRefreshToken: false,
-  },
-  realtime: {
-    params: {
-      eventsPerSecond: 10,
-    },
-  },
-});
+// ── Client singleton ──────────────────────────────────────────────────────────
+// Either an injected client (set via setRealtimeClient) or a lazily-created
+// internal one. Never both — first write wins.
+
+let _injectedClient: ReturnType<typeof createClient> | null = null;
+let _ownClient: ReturnType<typeof createClient> | null = null;
+
+/**
+ * Inject an existing Supabase client for reuse by the realtime service.
+ *
+ * Call this once at app startup BEFORE the first subscribeToOrders() call.
+ * In the customer app, pass customerSupabaseClient to avoid creating a
+ * separate 4th GoTrueClient instance in the browser.
+ *
+ * Safe to call multiple times with the same client (idempotent).
+ * Has no effect if a different client is already injected.
+ */
+export function setRealtimeClient(client: ReturnType<typeof createClient> | any): void {
+  if (!_injectedClient) {
+    _injectedClient = client;
+  }
+}
+
+function getSupabase(): ReturnType<typeof createClient> {
+  // Prefer the injected client (reduces GoTrueClient count on web).
+  if (_injectedClient) return _injectedClient;
+  // Lazy fallback: create once and reuse (partner/restaurant apps).
+  if (!_ownClient) {
+    _ownClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,   // prevent URL-fragment parsing on web
+        storageKey: 'niva-realtime-client',
+      },
+      realtime: {
+        params: {
+          eventsPerSecond: 10,
+        },
+      },
+    });
+  }
+  return _ownClient;
+}
 
 export type OrderChangeCallback = (payload: {
   eventType: 'INSERT' | 'UPDATE' | 'DELETE';
@@ -55,11 +94,11 @@ export function subscribeToOrders(
   // Remove any stale channel with the same name before creating a fresh one.
   const existing = channelRegistry.get(channelName);
   if (existing) {
-    supabase.removeChannel(existing);
+    getSupabase().removeChannel(existing);
     channelRegistry.delete(channelName);
   }
 
-  const channel = supabase
+  const channel = getSupabase()
     .channel(channelName)
     .on(
       'postgres_changes' as any,
@@ -91,7 +130,7 @@ export function subscribeToOrders(
 export function unsubscribeChannel(channelName: string): void {
   const ch = channelRegistry.get(channelName);
   if (ch) {
-    supabase.removeChannel(ch);
+    getSupabase().removeChannel(ch);
     channelRegistry.delete(channelName);
   }
 }
@@ -113,24 +152,24 @@ export function unsubscribeChannel(channelName: string): void {
 export function setRealtimeAuth(jwt: string | null): void {
   try {
     if (jwt) {
-      // RealtimeClient.setAuth is part of @supabase/realtime-js (included in
-      // @supabase/supabase-js v2). It pushes the JWT to the WebSocket so that
-      // Supabase evaluates RLS policies with auth.uid() = customer UUID.
-      (supabase.realtime as any).setAuth(jwt);
+      (getSupabase().realtime as any).setAuth(jwt);
     }
   } catch {
     // Swallow — the polling fallback in orders.tsx covers this case.
   }
 }
 
-/**
- * Unsubscribe every active channel (e.g. on logout).
- */
 export function unsubscribeAll(): void {
   for (const ch of channelRegistry.values()) {
-    supabase.removeChannel(ch);
+    getSupabase().removeChannel(ch);
   }
   channelRegistry.clear();
 }
 
-export { supabase as realtimeSupabase };
+/**
+ * Direct access to the realtime-capable Supabase client.
+ * Returns the injected client if setRealtimeClient() was called, otherwise
+ * lazily creates the internal one. Kept for any external caller that needs
+ * to interact with channels directly.
+ */
+export function getRealtimeClient() { return getSupabase(); }

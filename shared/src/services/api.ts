@@ -705,16 +705,29 @@ import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../constants';
 
 /**
- * Lightweight Supabase client used ONLY for session refresh operations.
- * No auto-refresh, no persistent session — we manage everything manually.
+ * Lazy singleton: only created on first call to refreshRestaurantSession().
+ *
+ * Motivation: the customer web app imports everything from @niva/shared, so a
+ * module-level createClient() here would create a GoTrueClient in the browser
+ * even though the customer app never calls refreshRestaurantSession() (it uses
+ * customerAuthApi.refreshSession() instead). Lazy creation eliminates the
+ * unnecessary 3rd GoTrueClient instance on web and removes one of the
+ * "Multiple GoTrueClient instances detected" console warnings.
  */
-const _refreshClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: {
-    persistSession: false,
-    autoRefreshToken: false,
-    detectSessionInUrl: false,
-  },
-});
+let _refreshClientInstance: ReturnType<typeof createClient> | null = null;
+function getRefreshClient(): ReturnType<typeof createClient> {
+  if (!_refreshClientInstance) {
+    _refreshClientInstance = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+        storageKey: 'niva-refresh-client',
+      },
+    });
+  }
+  return _refreshClientInstance;
+}
 
 /**
  * Refresh a Supabase session using the stored refresh token.
@@ -730,7 +743,7 @@ export async function refreshRestaurantSession(
   refreshToken: string
 ): Promise<{ access_token: string; refresh_token: string } | null> {
   try {
-    const { data, error } = await _refreshClient.auth.refreshSession({
+    const { data, error } = await getRefreshClient().auth.refreshSession({
       refresh_token: refreshToken,
     });
     if (error || !data?.session) return null;
@@ -746,21 +759,47 @@ export async function refreshRestaurantSession(
 // ─── Partner Supabase auth (partner uses Supabase directly) ──────────────────
 
 /**
- * Lightweight Supabase client used only for partner sign-in.
+ * Lazy singleton for partner sign-in.
  * Partner auth uses synthetic email: phone@partner.com
+ *
+ * Lazy creation means the customer web app does not pay the cost of a 4th
+ * GoTrueClient instance even though it never performs partner authentication.
+ * The partner app creates the client on its first auth call.
+ *
+ * storageKey is unique so the library does not emit "Multiple GoTrueClient
+ * instances" console warnings when multiple clients share the same project URL.
  */
-export const partnerSupabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: {
-    persistSession: false, // We manage session manually via expo-secure-store
-    autoRefreshToken: false,
-    detectSessionInUrl: false,
-  },
-});
+let _partnerClientInstance: ReturnType<typeof createClient> | null = null;
+function getPartnerClient(): ReturnType<typeof createClient> {
+  if (!_partnerClientInstance) {
+    _partnerClientInstance = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+        storageKey: 'niva-partner-client',
+      },
+    });
+  }
+  return _partnerClientInstance;
+}
+
+/**
+ * Direct reference to the partner client — provided for the partner app's
+ * signOut call which references the client directly. Calling this getter
+ * creates the client on first access; it is a no-op if already created.
+ */
+export function getPartnerSupabaseClient() { return getPartnerClient(); }
+/** @deprecated Use getPartnerSupabaseClient() — kept for backward compatibility. */
+export const partnerSupabaseClient = new Proxy(
+  {} as ReturnType<typeof createClient>,
+  { get: (_t, prop) => (getPartnerClient() as any)[prop] }
+);
 
 export const partnerAuthApi = {
   signIn: async (phone: string, password: string) => {
     const email = `${phone}@partner.com`;
-    const { data, error } = await partnerSupabaseClient.auth.signInWithPassword({
+    const { data, error } = await getPartnerClient().auth.signInWithPassword({
       email,
       password,
     });
@@ -769,17 +808,17 @@ export const partnerAuthApi = {
   },
 
   refreshSession: async (refreshToken: string) => {
-    const { data, error } = await partnerSupabaseClient.auth.refreshSession({
+    const { data, error } = await getPartnerClient().auth.refreshSession({
       refresh_token: refreshToken,
     });
     if (error) throw new Error(error.message);
     return data;
   },
 
-  signOut: async (token: string) => {
+  signOut: async (_token: string) => {
     // Sign out via supabase — best-effort
     try {
-      await partnerSupabaseClient.auth.signOut();
+      await getPartnerClient().auth.signOut();
     } catch {
       // ignore
     }
@@ -847,6 +886,10 @@ export const customerSupabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_K
     // PKCE code verifier — which this stateless client (persistSession: false)
     // would not retain between opening the browser and the callback.
     flowType: 'implicit',
+    // Unique key so the library does not emit "Multiple GoTrueClient instances"
+    // when both the customer client and other shared-package clients initialise
+    // from the same Supabase project URL.
+    storageKey: 'niva-customer-client',
   },
 });
 

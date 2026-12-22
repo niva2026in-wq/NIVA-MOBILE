@@ -31,6 +31,8 @@ import {
   saveCustomerSession,
   customerAuthApi,
   setAuthRefresher,
+  customerSupabaseClient,
+  setRealtimeClient,
 } from '@niva/shared';
 import type { CustomerSession } from '@niva/shared';
 import { CustomerProvider, useCustomerStore } from '../src/services/customerStore';
@@ -78,6 +80,12 @@ function RootLayoutInner() {
   useEffect(() => {
     if (initStarted.current) return;
     initStarted.current = true;
+
+    // Inject the customer Supabase client into the realtime service so that
+    // both auth and realtime share the same GoTrueClient instance on web.
+    // This reduces the browser's GoTrueClient count from 4 to 2 (customer +
+    // realtime become 1 shared instance; refresh/partner are lazy singletons).
+    setRealtimeClient(customerSupabaseClient);
 
     // 401 → refresh → retry handler (shared API layer)
     setAuthRefresher(async () => {
