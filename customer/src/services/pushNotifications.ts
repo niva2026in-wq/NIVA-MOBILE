@@ -223,6 +223,40 @@ export async function unregisterAllPushTokens(authToken: string): Promise<void> 
   } catch {}
 }
 
+/**
+ * Subscribe to native FCM token rotations and re-register the new token with
+ * the backend so this device keeps receiving notifications.
+ *
+ * FCM rotates the device registration token periodically (app data cleared,
+ * restore to a new device, Play Services refresh). Without this listener the
+ * backend keeps the STALE token — the send then fails as UNREGISTERED and the
+ * device silently stops receiving pushes. `getAuthToken` is read lazily at fire
+ * time so the latest session token is used; if the user is logged out we skip
+ * (the per-login setupCustomerPush will re-register on next sign-in).
+ *
+ * Returns a subscription with `.remove()`, or null in Expo Go / on web.
+ */
+export function addPushTokenRefreshListener(
+  getAuthToken: () => string | null | undefined
+): Subscription {
+  const N = getNotifications();
+  if (!N || typeof (N as any).addPushTokenListener !== 'function') return null;
+
+  const sub = (N as any).addPushTokenListener((tokenData: unknown) => {
+    // Native device push token events deliver { type, data }; be defensive.
+    const token =
+      typeof tokenData === 'string'
+        ? tokenData
+        : (tokenData as { data?: string } | null)?.data;
+    if (!token) return;
+    const authToken = getAuthToken();
+    if (!authToken) return; // no session yet — next login re-registers
+    AsyncStorage.setItem(DEVICE_TOKEN_KEY, String(token)).catch(() => {});
+    registerPushToken(String(token), authToken).catch(() => {});
+  });
+  return sub;
+}
+
 /** The Expo push token this device registered, if any. */
 export async function getStoredDeviceToken(): Promise<string | null> {
   try { return await AsyncStorage.getItem(DEVICE_TOKEN_KEY); } catch { return null; }

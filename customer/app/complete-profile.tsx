@@ -101,8 +101,9 @@ export default function CompleteProfileScreen() {
       }
     } catch (e: any) {
       const msg = e?.message ?? 'Could not save your profile. Please try again.';
-      setError(/phone number is already registered/i.test(msg)
-        ? 'This phone number is already linked to another account.'
+      const phoneConflict = e?.data?.code === 'PHONE_IN_USE' || /already registered|already linked/i.test(msg);
+      setError(phoneConflict
+        ? "This number already belongs to a NIVA account. If it's yours, go back and sign in with the Google or email you first used — your orders, wallet and addresses are safe there. If you think this is a mistake, contact NIVA support."
         : msg);
       setSaving(false);
     }

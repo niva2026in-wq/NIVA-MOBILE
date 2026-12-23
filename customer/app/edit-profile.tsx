@@ -80,9 +80,13 @@ export default function EditProfileScreen() {
       }
     } catch (e: any) {
       const msg = e?.message ?? 'Failed to update profile.';
-      Alert.alert('Error', /phone number is already registered/i.test(msg)
-        ? 'This phone number is already linked to another account.'
-        : msg);
+      const phoneConflict = e?.data?.code === 'PHONE_IN_USE' || /already registered|already linked/i.test(msg);
+      Alert.alert(
+        phoneConflict ? 'Number already in use' : 'Error',
+        phoneConflict
+          ? "This number already belongs to another NIVA account. If it's yours, sign in with the Google or email you first used. If you think this is a mistake, contact NIVA support."
+          : msg
+      );
     } finally { setSaving(false); }
   };
 

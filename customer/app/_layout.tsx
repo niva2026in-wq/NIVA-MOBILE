@@ -44,6 +44,7 @@ import { restoreSession } from '../src/services/customerAuth';
 import {
   setupCustomerPush,
   addNotificationResponseListener,
+  addPushTokenRefreshListener,
   handleLastNotificationResponse,
 } from '../src/services/pushNotifications';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
@@ -75,7 +76,10 @@ function RootLayoutInner() {
   const initStarted = useRef(false);
   const notificationListener  = useRef<{ remove: () => void } | null>(null);
   const responseListener      = useRef<{ remove: () => void } | null>(null);
+  const tokenRefreshListener  = useRef<{ remove: () => void } | null>(null);
   const pushSetupForCustomer  = useRef<string | null>(null);
+  // Latest session access token, read lazily by the FCM token-refresh listener.
+  const sessionTokenRef       = useRef<string | null>(null);
 
   useEffect(() => {
     if (initStarted.current) return;
@@ -158,6 +162,18 @@ function RootLayoutInner() {
     // Fire-and-forget — push failure must never block the UI.
     setupCustomerPush(token).catch(() => {});
   }, [authState, session?.token, session?.customer?.id]);
+
+  // Keep the latest access token available to the token-refresh listener.
+  useEffect(() => { sessionTokenRef.current = session?.token ?? null; }, [session?.token]);
+
+  // ── FCM token-refresh listener ─────────────────────────────────────────────
+  // Re-registers this device when FCM rotates its token so the backend never
+  // holds a stale token. Reads the current session token lazily (no re-subscribe
+  // on every token change). Safe no-op in Expo Go / on web.
+  useEffect(() => {
+    tokenRefreshListener.current = addPushTokenRefreshListener(() => sessionTokenRef.current);
+    return () => { tokenRefreshListener.current?.remove(); };
+  }, []);
 
   // ── Push notification tap handler ──────────────────────────────────────────
   // Uses lazy helpers from pushNotifications.ts — safe no-ops in Expo Go.
